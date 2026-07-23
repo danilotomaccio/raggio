@@ -1,0 +1,538 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Raggio — dove arrivi in auto</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500;12..96,700;12..96,800&family=Instrument+Sans:wght@400;500;600&family=JetBrains+Mono:wght@500;700&display=swap" rel="stylesheet">
+<style>
+  :root{
+    --ink:#182226;
+    --ink-soft:#4c5a5e;
+    --paper:#f4f5f2;
+    --card:#ffffff;
+    --hairline:#d9ddd4;
+    --b30:#0e7c66;
+    --b60:#b97e10;
+    --b90:#c2472e;
+    --b120:#64379f;
+    --focus:#0e7c66;
+    --radius:14px;
+    --panel-w:380px;
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  html,body{height:100%}
+  body{
+    font-family:'Instrument Sans',system-ui,sans-serif;
+    color:var(--ink);
+    background:var(--paper);
+    overflow:hidden;
+  }
+  #app{display:flex;height:100dvh}
+  /* ---------- Pannello ---------- */
+  #panel{
+    width:var(--panel-w);
+    min-width:var(--panel-w);
+    height:100%;
+    overflow-y:auto;
+    background:var(--paper);
+    border-right:1px solid var(--hairline);
+    display:flex;flex-direction:column;
+    z-index:1000;
+  }
+  header{padding:22px 20px 14px}
+  h1{
+    font-family:'Bricolage Grotesque',sans-serif;
+    font-weight:800;font-size:30px;letter-spacing:-.02em;line-height:1;
+  }
+  h1 .dot{color:var(--b90)}
+  .tag{margin-top:6px;color:var(--ink-soft);font-size:13.5px}
+  section{padding:0 20px 16px}
+  .label{
+    font-family:'JetBrains Mono',monospace;
+    font-size:10.5px;font-weight:700;letter-spacing:.14em;text-transform:uppercase;
+    color:var(--ink-soft);margin-bottom:8px;
+  }
+  /* ricerca */
+  .searchrow{display:flex;gap:8px}
+  #q{
+    flex:1;padding:11px 13px;font:inherit;font-size:14.5px;
+    border:1.5px solid var(--hairline);border-radius:var(--radius);
+    background:var(--card);color:var(--ink);outline:none;
+  }
+  #q:focus{border-color:var(--focus)}
+  button{
+    font:inherit;cursor:pointer;border:none;border-radius:var(--radius);
+  }
+  .btn{
+    padding:11px 14px;font-size:14px;font-weight:600;
+    background:var(--ink);color:#fff;
+  }
+  .btn:hover{background:#2a373c}
+  .btn.ghost{
+    background:var(--card);color:var(--ink);
+    border:1.5px solid var(--hairline);width:100%;margin-top:8px;
+  }
+  .btn.ghost:hover{border-color:var(--ink)}
+  button:focus-visible,#q:focus-visible,.chip:focus-visible{outline:2.5px solid var(--focus);outline-offset:2px}
+  #geo-hint{font-size:12.5px;color:var(--ink-soft);margin-top:6px;display:none}
+  #results{
+    margin-top:8px;background:var(--card);border:1.5px solid var(--hairline);
+    border-radius:var(--radius);overflow:hidden;display:none;
+  }
+  #results div{
+    padding:10px 13px;font-size:13.5px;cursor:pointer;
+    border-bottom:1px solid var(--hairline);
+  }
+  #results div:last-child{border-bottom:none}
+  #results div:hover{background:var(--paper)}
+  /* chips tempo */
+  .chips{display:flex;gap:8px}
+  .chip{
+    flex:1;padding:10px 0;text-align:center;
+    font-family:'JetBrains Mono',monospace;font-size:13px;font-weight:700;
+    background:var(--card);border:1.5px solid var(--hairline);border-radius:var(--radius);
+    color:var(--ink-soft);
+  }
+  .chip.on{color:#fff}
+  .chip[data-m="30"].on{background:var(--b30);border-color:var(--b30)}
+  .chip[data-m="60"].on{background:var(--b60);border-color:var(--b60)}
+  .chip[data-m="90"].on{background:var(--b90);border-color:var(--b90)}
+  .chip[data-m="120"].on{background:var(--b120);border-color:var(--b120)}
+  /* toggles */
+  .tog{display:flex;align-items:center;gap:9px;font-size:14px;padding:5px 0;cursor:pointer;user-select:none}
+  .tog input{width:16px;height:16px;accent-color:var(--ink);cursor:pointer}
+  /* stato */
+  #status{
+    margin:0 20px 12px;padding:10px 13px;border-radius:var(--radius);
+    font-size:13px;display:none;background:#e8ecdf;color:#3c4a2e;
+  }
+  #status.err{background:#f4dcd4;color:#7c2d16}
+  #status.load{background:#e4e9ec;color:var(--ink-soft)}
+  /* lista risultati */
+  #list{flex:1;padding:0 20px 24px}
+  .band{margin-bottom:14px}
+  .bandhead{
+    display:flex;align-items:baseline;gap:8px;
+    padding:8px 0 6px;border-bottom:2px solid var(--hairline);margin-bottom:4px;
+  }
+  .swatch{width:11px;height:11px;border-radius:3px;flex:none;align-self:center}
+  .bandhead b{font-family:'Bricolage Grotesque',sans-serif;font-weight:700;font-size:16px}
+  .bandhead span{font-family:'JetBrains Mono',monospace;font-size:11px;color:var(--ink-soft);margin-left:auto}
+  .item{
+    display:flex;align-items:center;gap:8px;
+    padding:8px 6px;border-radius:9px;cursor:pointer;font-size:14px;
+  }
+  .item:hover{background:#e9ebe4}
+  .item .km{
+    margin-left:auto;font-family:'JetBrains Mono',monospace;
+    font-size:11.5px;color:var(--ink-soft);flex:none;
+  }
+  .item .poi-ico{flex:none;font-size:13px}
+  .empty{color:var(--ink-soft);font-size:13px;padding:6px 0}
+  footer{
+    padding:12px 20px 18px;font-size:11px;color:var(--ink-soft);
+    border-top:1px solid var(--hairline);line-height:1.5;
+  }
+  footer a{color:inherit}
+  /* ---------- Mappa ---------- */
+  #map{flex:1;height:100%;background:#dfe4dd}
+  .leaflet-container{font:inherit}
+  .popup-name{font-family:'Bricolage Grotesque',sans-serif;font-weight:700;font-size:16px}
+  .popup-band{font-family:'JetBrains Mono',monospace;font-size:11px;margin:3px 0 8px}
+  .popup-actions{display:flex;flex-direction:column;gap:6px}
+  .popup-actions button,.popup-actions a{
+    display:block;text-align:center;text-decoration:none;
+    padding:7px 10px;border-radius:9px;font-size:12.5px;font-weight:600;
+    background:var(--ink);color:#fff;border:none;cursor:pointer;font-family:inherit;
+  }
+  .popup-actions a.sec{background:var(--paper);color:var(--ink);border:1.5px solid var(--hairline)}
+  .exact{font-family:'JetBrains Mono',monospace;font-size:13px;font-weight:700;margin-top:6px}
+  /* origin marker */
+  .origin-pin{
+    width:18px;height:18px;border-radius:50%;
+    background:var(--ink);border:3.5px solid #fff;
+    box-shadow:0 1px 6px rgba(0,0,0,.4);
+  }
+  /* ---------- Mobile ---------- */
+  @media (max-width:760px){
+    #app{flex-direction:column-reverse}
+    #panel{
+      width:100%;min-width:0;height:52%;
+      border-right:none;border-top:1.5px solid var(--hairline);
+      border-radius:18px 18px 0 0;margin-top:-16px;background:var(--paper);
+    }
+    #map{height:48%;flex:none}
+    header{padding-top:14px}
+    h1{font-size:24px}
+  }
+  @media (prefers-reduced-motion:reduce){
+    *{animation:none!important;transition:none!important}
+  }
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="panel">
+    <header>
+      <h1>Raggio<span class="dot">.</span></h1>
+      <div class="tag">Scegli da dove parti. Ti mostro fin dove arrivi in auto — e cosa c'è da vedere.</div>
+    </header>
+
+    <section>
+      <div class="label">Punto di partenza</div>
+      <div class="searchrow">
+        <input id="q" type="text" placeholder="Cerca una città o un indirizzo…" autocomplete="off">
+        <button class="btn" id="searchBtn">Cerca</button>
+      </div>
+      <div id="results"></div>
+      <button class="btn ghost" id="geoBtn">📍 Usa la mia posizione</button>
+      <div id="geo-hint">Se la posizione è bloccata dal browser, cerca il luogo qui sopra.</div>
+    </section>
+
+    <section>
+      <div class="label">Tempo massimo di guida</div>
+      <div class="chips" role="group" aria-label="Tempo massimo">
+        <button class="chip" data-m="30">30′</button>
+        <button class="chip" data-m="60">1 h</button>
+        <button class="chip on" data-m="90">1½ h</button>
+        <button class="chip" data-m="120">2 h</button>
+      </div>
+    </section>
+
+    <section>
+      <div class="label">Cosa mostrare</div>
+      <label class="tog"><input type="checkbox" id="togTowns" checked> Città e paesi</label>
+      <label class="tog"><input type="checkbox" id="togVillages"> Anche i piccoli borghi <span style="color:var(--ink-soft);font-size:12px">(più lento)</span></label>
+      <label class="tog"><input type="checkbox" id="togPoi"> Punti d'interesse (castelli, siti, parchi)</label>
+    </section>
+
+    <div id="status"></div>
+
+    <div id="list">
+      <div class="empty">Imposta un punto di partenza per cominciare. Puoi anche cliccare direttamente sulla mappa.</div>
+    </div>
+
+    <footer>
+      Dati © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a> · Isocrone: Valhalla (FOSSGIS) · Tempi esatti: OSRM · Geocoding: Nominatim. I tempi sono stime senza traffico.
+    </footer>
+  </div>
+  <div id="map"></div>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script>
+(function(){
+"use strict";
+
+// ---------- costanti ----------
+const BAND_COLORS = {30:'#0e7c66',60:'#b97e10',90:'#c2472e',120:'#64379f'};
+const BAND_LABEL  = {30:'Entro 30 minuti',60:'Da 30 min a 1 ora',90:'Da 1 ora a 1 ora e ½',120:'Da 1 ora e ½ a 2 ore'};
+const $ = s => document.querySelector(s);
+
+// ---------- stato ----------
+let origin = null;          // {lat, lon, name}
+let maxMinutes = 90;
+let isoFeatures = [];       // features Valhalla ordinate per contour crescente
+let running = false;
+
+// ---------- mappa ----------
+const map = L.map('map',{zoomControl:true}).setView([42.5,12.5],6);
+L.tileLayer('https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png',{
+  attribution:'© OpenStreetMap, © CARTO', maxZoom:19
+}).addTo(map);
+
+const isoLayer   = L.layerGroup().addTo(map);
+const townLayer  = L.layerGroup().addTo(map);
+const poiLayer   = L.layerGroup().addTo(map);
+let originMarker = null;
+
+map.on('click', e=>{
+  setOrigin(e.latlng.lat, e.latlng.lng, 'Punto scelto sulla mappa');
+});
+
+// ---------- stato UI ----------
+function status(msg, cls){
+  const el = $('#status');
+  if(!msg){ el.style.display='none'; return; }
+  el.className = cls||''; el.style.display='block'; el.textContent = msg;
+}
+
+// ---------- geocoding ----------
+async function search(){
+  const q = $('#q').value.trim();
+  if(!q) return;
+  status('Cerco "'+q+'"…','load');
+  try{
+    const r = await fetch('https://nominatim.openstreetmap.org/search?format=json&limit=5&accept-language=it&q='+encodeURIComponent(q));
+    const data = await r.json();
+    status(null);
+    const box = $('#results');
+    box.innerHTML='';
+    if(!data.length){ status('Nessun risultato per "'+q+'". Prova ad aggiungere la provincia.','err'); return; }
+    data.forEach(p=>{
+      const d = document.createElement('div');
+      d.textContent = p.display_name;
+      d.onclick = ()=>{ box.style.display='none'; setOrigin(+p.lat,+p.lon,p.display_name.split(',')[0]); };
+      box.appendChild(d);
+    });
+    box.style.display='block';
+  }catch(e){ status('Ricerca non riuscita: controlla la connessione.','err'); }
+}
+$('#searchBtn').onclick = search;
+$('#q').addEventListener('keydown', e=>{ if(e.key==='Enter') search(); });
+
+$('#geoBtn').onclick = ()=>{
+  if(!navigator.geolocation){ geoFail(); return; }
+  status('Rilevo la posizione…','load');
+  navigator.geolocation.getCurrentPosition(
+    p=> setOrigin(p.coords.latitude, p.coords.longitude, 'La tua posizione'),
+    geoFail, {timeout:8000}
+  );
+};
+function geoFail(){
+  status('Posizione non disponibile (spesso è bloccata in questa finestra). Cerca il luogo o clicca sulla mappa.','err');
+  $('#geo-hint').style.display='block';
+}
+
+// ---------- selezione tempo ----------
+document.querySelectorAll('.chip').forEach(c=>{
+  c.onclick = ()=>{
+    document.querySelectorAll('.chip').forEach(x=>x.classList.remove('on'));
+    c.classList.add('on');
+    maxMinutes = +c.dataset.m;
+    if(origin) run();
+  };
+});
+['togTowns','togVillages','togPoi'].forEach(id=>{
+  $('#'+id).onchange = ()=>{ if(origin && isoFeatures.length) loadPlaces(); };
+});
+
+// ---------- origine ----------
+function setOrigin(lat, lon, name){
+  origin = {lat, lon, name};
+  if(originMarker) map.removeLayer(originMarker);
+  originMarker = L.marker([lat,lon],{
+    icon:L.divIcon({className:'',html:'<div class="origin-pin"></div>',iconSize:[18,18],iconAnchor:[9,9]}),
+    zIndexOffset:1000
+  }).addTo(map).bindPopup('<b>Partenza:</b> '+esc(name));
+  run();
+}
+
+// ---------- isocrone (Valhalla) ----------
+async function run(){
+  if(running) return;
+  running = true;
+  isoLayer.clearLayers(); townLayer.clearLayers(); poiLayer.clearLayers();
+  $('#list').innerHTML='';
+  status('Calcolo fin dove arrivi in '+fmtMin(maxMinutes)+'…','load');
+  try{
+    const contours = [30,60,90,120].filter(m=>m<=maxMinutes).map(t=>({time:t}));
+    const req = {locations:[{lat:origin.lat,lon:origin.lon}],costing:'auto',contours,polygons:true};
+    const r = await fetch('https://valhalla1.openstreetmap.de/isochrone?json='+encodeURIComponent(JSON.stringify(req)));
+    if(!r.ok) throw new Error('HTTP '+r.status);
+    const gj = await r.json();
+    isoFeatures = (gj.features||[])
+      .filter(f=>f.geometry && (f.geometry.type==='Polygon'||f.geometry.type==='MultiPolygon'))
+      .sort((a,b)=>a.properties.contour-b.properties.contour);
+    if(!isoFeatures.length) throw new Error('nessuna isocrona');
+
+    // disegna dall'anello più grande al più piccolo
+    [...isoFeatures].reverse().forEach(f=>{
+      const c = BAND_COLORS[f.properties.contour] || '#555';
+      L.geoJSON(f,{style:{color:c,weight:2.5,fillColor:c,fillOpacity:0.07}}).addTo(isoLayer);
+    });
+    const outer = L.geoJSON(isoFeatures[isoFeatures.length-1]);
+    map.fitBounds(outer.getBounds().pad(0.05));
+    status(null);
+    await loadPlaces();
+  }catch(e){
+    status('Non riesco a calcolare le isocrone in questo momento (il servizio pubblico a volte è sovraccarico). Riprova tra qualche secondo.','err');
+  }
+  running = false;
+}
+
+// ---------- luoghi (Overpass) ----------
+async function loadPlaces(){
+  townLayer.clearLayers(); poiLayer.clearLayers();
+  const wantTowns = $('#togTowns').checked;
+  const wantVill  = $('#togVillages').checked;
+  const wantPoi   = $('#togPoi').checked;
+  $('#list').innerHTML='';
+  if(!wantTowns && !wantVill && !wantPoi){
+    $('#list').innerHTML='<div class="empty">Seleziona almeno una categoria da mostrare.</div>'; return;
+  }
+  const outer = L.geoJSON(isoFeatures[isoFeatures.length-1]).getBounds();
+  const bbox = [outer.getSouth(),outer.getWest(),outer.getNorth(),outer.getEast()].map(v=>v.toFixed(4)).join(',');
+
+  const parts = [];
+  if(wantTowns || wantVill){
+    const places = wantVill ? 'city|town|village' : 'city|town';
+    parts.push(`node["place"~"^(${places})$"](${bbox});`);
+  }
+  if(wantPoi){
+    parts.push(`nwr["historic"~"^(castle|archaeological_site)$"]["name"](${bbox});`);
+    parts.push(`nwr["tourism"~"^(theme_park|zoo|aquarium)$"]["name"](${bbox});`);
+  }
+  const query = `[out:json][timeout:60];( ${parts.join(' ')} );out center ${wantVill?900:500};`;
+
+  status('Cerco paesi e luoghi nel raggio…','load');
+  let els;
+  try{
+    const r = await fetch('https://overpass-api.de/api/interpreter',{
+      method:'POST', body:'data='+encodeURIComponent(query),
+      headers:{'Content-Type':'application/x-www-form-urlencoded'}
+    });
+    if(!r.ok) throw new Error('HTTP '+r.status);
+    els = (await r.json()).elements || [];
+  }catch(e){
+    status('Il servizio dei luoghi (Overpass) è momentaneamente saturo. Riprova a breve o riduci le categorie.','err');
+    return;
+  }
+
+  const bands = {}; // minuti -> {towns:[], pois:[]}
+  isoFeatures.forEach(f=>bands[f.properties.contour]={towns:[],pois:[]});
+
+  els.forEach(el=>{
+    const lat = el.lat ?? el.center?.lat, lon = el.lon ?? el.center?.lon;
+    const name = el.tags?.name;
+    if(lat==null||lon==null||!name) return;
+    const band = classify(lon,lat);
+    if(band==null) return;
+    const entry = {name, lat, lon, km:haversine(origin.lat,origin.lon,lat,lon)};
+    if(el.tags.place){
+      entry.kind = el.tags.place;
+      bands[band].towns.push(entry);
+    }else{
+      entry.kind = el.tags.historic || el.tags.tourism;
+      entry.ico = ({castle:'🏰',archaeological_site:'🏛️',theme_park:'🎢',zoo:'🦁',aquarium:'🐠'})[entry.kind] || '★';
+      bands[band].pois.push(entry);
+    }
+  });
+
+  renderBands(bands);
+  status(null);
+}
+
+// primo anello (più piccolo) che contiene il punto
+function classify(lon,lat){
+  for(const f of isoFeatures){
+    if(inGeom(lon,lat,f.geometry)) return f.properties.contour;
+  }
+  return null;
+}
+function inGeom(lon,lat,g){
+  if(g.type==='Polygon') return inPoly(lon,lat,g.coordinates);
+  if(g.type==='MultiPolygon') return g.coordinates.some(p=>inPoly(lon,lat,p));
+  return false;
+}
+function inPoly(lon,lat,rings){
+  if(!inRing(lon,lat,rings[0])) return false;
+  for(let i=1;i<rings.length;i++) if(inRing(lon,lat,rings[i])) return false;
+  return true;
+}
+function inRing(x,y,ring){
+  let inside=false;
+  for(let i=0,j=ring.length-1;i<ring.length;j=i++){
+    const xi=ring[i][0],yi=ring[i][1],xj=ring[j][0],yj=ring[j][1];
+    if(((yi>y)!==(yj>y)) && (x < (xj-xi)*(y-yi)/(yj-yi)+xi)) inside=!inside;
+  }
+  return inside;
+}
+
+// ---------- render ----------
+function renderBands(bands){
+  const list = $('#list');
+  list.innerHTML='';
+  let total=0;
+  isoFeatures.forEach(f=>{
+    const m = f.properties.contour;
+    const b = bands[m];
+    b.towns.sort((a,z)=>a.km-z.km);
+    b.pois.sort((a,z)=>a.km-z.km);
+    const n = b.towns.length + b.pois.length;
+    total += n;
+    const div = document.createElement('div');
+    div.className='band';
+    div.innerHTML = `<div class="bandhead">
+        <span class="swatch" style="background:${BAND_COLORS[m]}"></span>
+        <b>${BAND_LABEL[m]}</b><span>${n} luoghi</span>
+      </div>`;
+    if(!n) div.innerHTML += '<div class="empty">Nessun luogo trovato in questa fascia.</div>';
+    b.towns.forEach(t=> div.appendChild(rowEl(t,m,false)));
+    b.pois.forEach(p=> div.appendChild(rowEl(p,m,true)));
+    list.appendChild(div);
+
+    b.towns.forEach(t=> addMarker(t,m,false));
+    b.pois.forEach(p=> addMarker(p,m,true));
+  });
+  if(!total) list.innerHTML='<div class="empty">Nessun luogo trovato. Prova ad aumentare il tempo o ad attivare i piccoli borghi.</div>';
+}
+
+function rowEl(p,m,isPoi){
+  const d = document.createElement('div');
+  d.className='item';
+  d.innerHTML = (isPoi?`<span class="poi-ico">${p.ico}</span>`:`<span class="swatch" style="background:${BAND_COLORS[m]};opacity:.85"></span>`)
+    + `<span>${esc(p.name)}</span><span class="km">${p.km.toFixed(0)} km</span>`;
+  d.onclick = ()=>{ map.flyTo([p.lat,p.lon], Math.max(map.getZoom(),10)); if(p._marker) p._marker.openPopup(); };
+  return d;
+}
+
+function addMarker(p,m,isPoi){
+  const c = BAND_COLORS[m];
+  const mk = isPoi
+    ? L.marker([p.lat,p.lon],{icon:L.divIcon({className:'',html:`<div style="font-size:17px;filter:drop-shadow(0 1px 1px rgba(0,0,0,.4))">${p.ico}</div>`,iconSize:[20,20],iconAnchor:[10,10]})})
+    : L.circleMarker([p.lat,p.lon],{radius: p.kind==='city'?8:p.kind==='town'?6:4, color:'#fff', weight:1.5, fillColor:c, fillOpacity:0.95});
+  mk.bindPopup(()=>popupHtml(p,m));
+  mk.addTo(isPoi?poiLayer:townLayer);
+  p._marker = mk;
+}
+
+function popupHtml(p,m){
+  const gmaps = `https://www.google.com/maps/dir/?api=1&origin=${origin.lat},${origin.lon}&destination=${p.lat},${p.lon}&travelmode=driving`;
+  const wiki = `https://it.wikipedia.org/wiki/Special:Search?search=${encodeURIComponent(p.name)}`;
+  const el = document.createElement('div');
+  el.innerHTML = `
+    <div class="popup-name">${esc(p.name)}</div>
+    <div class="popup-band" style="color:${BAND_COLORS[m]}">● ${BAND_LABEL[m].toLowerCase()} · ~${p.km.toFixed(0)} km</div>
+    <div class="popup-actions">
+      <button data-x="exact">⏱ Tempo esatto di guida</button>
+      <a class="sec" href="${gmaps}" target="_blank" rel="noopener">Indicazioni su Google Maps</a>
+      <a class="sec" href="${wiki}" target="_blank" rel="noopener">Cerca su Wikipedia</a>
+    </div>
+    <div class="exact"></div>`;
+  el.querySelector('[data-x=exact]').onclick = async ev=>{
+    const out = el.querySelector('.exact');
+    ev.target.disabled = true; out.textContent='calcolo…';
+    try{
+      const r = await fetch(`https://router.project-osrm.org/route/v1/driving/${origin.lon},${origin.lat};${p.lon},${p.lat}?overview=false`);
+      const j = await r.json();
+      if(j.routes?.length){
+        const sec = j.routes[0].duration, km = j.routes[0].distance/1000;
+        out.textContent = `→ ${fmtMin(Math.round(sec/60))} · ${km.toFixed(0)} km su strada`;
+      } else out.textContent='percorso non trovato';
+    }catch(e){ out.textContent='servizio non raggiungibile, riprova'; }
+  };
+  return el;
+}
+
+// ---------- util ----------
+function haversine(a,b,c,d){
+  const R=6371, r=x=>x*Math.PI/180;
+  const dLat=r(c-a), dLon=r(d-b);
+  const h=Math.sin(dLat/2)**2 + Math.cos(r(a))*Math.cos(r(c))*Math.sin(dLon/2)**2;
+  return 2*R*Math.asin(Math.sqrt(h));
+}
+function fmtMin(m){
+  if(m<60) return m+' min';
+  const h=Math.floor(m/60), r=m%60;
+  return r? `${h} h ${r} min` : `${h} ${h>1?'ore':'ora'}`;
+}
+function esc(s){ return String(s).replace(/[&<>"']/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+
+})();
+</script>
+</body>
+</html>
