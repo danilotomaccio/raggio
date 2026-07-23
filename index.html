@@ -354,6 +354,43 @@ async function run(){
   running = false;
 }
 
+// ---------- Overpass con fallback tra mirror ----------
+// Il servizio pubblico ufficiale (overpass-api.de) è spesso saturo: se
+// risponde 429/504 o va in timeout si passa automaticamente al mirror
+// successivo, così una singola istanza sovraccarica non blocca la ricerca.
+const OVERPASS_ENDPOINTS = [
+  'https://overpass.kumi.systems/api/interpreter',
+  'https://overpass.private.coffee/api/interpreter',
+  'https://overpass-api.de/api/interpreter'
+];
+const OVERPASS_TIMEOUT_MS = 35000;
+
+async function queryOverpass(query){
+  let lastErr;
+  for(const url of OVERPASS_ENDPOINTS){
+    const ctrl = new AbortController();
+    const timer = setTimeout(()=>ctrl.abort(), OVERPASS_TIMEOUT_MS);
+    try{
+      const r = await fetch(url,{
+        method:'POST', body:'data='+encodeURIComponent(query),
+        headers:{'Content-Type':'application/x-www-form-urlencoded'},
+        signal: ctrl.signal
+      });
+      // 429 = troppe richieste, 504 = gateway sovraccarico: prova il prossimo mirror
+      if(r.status===429 || r.status===502 || r.status===504){
+        lastErr = new Error('HTTP '+r.status); continue;
+      }
+      if(!r.ok) throw new Error('HTTP '+r.status);
+      return (await r.json()).elements || [];
+    }catch(e){
+      lastErr = e;   // timeout, errore di rete o CORS: passa al mirror successivo
+    }finally{
+      clearTimeout(timer);
+    }
+  }
+  throw lastErr || new Error('nessun endpoint Overpass disponibile');
+}
+
 // ---------- luoghi (Overpass) ----------
 async function loadPlaces(){
   townLayer.clearLayers(); poiLayer.clearLayers();
@@ -381,14 +418,9 @@ async function loadPlaces(){
   status('Cerco paesi e luoghi nel raggio…','load');
   let els;
   try{
-    const r = await fetch('https://overpass-api.de/api/interpreter',{
-      method:'POST', body:'data='+encodeURIComponent(query),
-      headers:{'Content-Type':'application/x-www-form-urlencoded'}
-    });
-    if(!r.ok) throw new Error('HTTP '+r.status);
-    els = (await r.json()).elements || [];
+    els = await queryOverpass(query);
   }catch(e){
-    status('Il servizio dei luoghi (Overpass) è momentaneamente saturo. Riprova a breve o riduci le categorie.','err');
+    status('Il servizio dei luoghi (Overpass) è saturo su tutti i mirror in questo momento. Riprova tra qualche secondo o riduci le categorie.','err');
     return;
   }
 
