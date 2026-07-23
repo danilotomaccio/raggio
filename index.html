@@ -228,6 +228,10 @@
 
     <div id="status"></div>
 
+    <section id="shareSec" style="display:none;padding-bottom:10px">
+      <button class="btn ghost" id="shareBtn" style="margin-top:0">🔗 Condividi questa ricerca</button>
+    </section>
+
     <div id="list">
       <div class="empty">Imposta un punto di partenza per cominciare. Puoi anche cliccare direttamente sulla mappa.</div>
     </div>
@@ -258,6 +262,9 @@ let isoFeatures = [];       // features Valhalla ordinate per contour crescente
 // nuovo punto e le risposte arrivate in ritardo vengono scartate.
 let gen = 0;
 let loadSeq = 0;
+let sharedPlaces = null;    // risultati arrivati da un link condiviso, usati una volta
+let lastPlaces = null;      // ultimi luoghi renderizzati, per costruire il link
+let lastPlacesFlags = '';
 
 // ---------- mappa ----------
 const map = L.map('map',{zoomControl:true}).setView([42.5,12.5],6);
@@ -314,6 +321,74 @@ function cacheSet(key, v){
   }
 }
 
+// ---------- link condivisibili ----------
+// La ricerca vive nell'hash della URL (#o=lat,lon&n=nome&t=minuti&f=filtri).
+// Il bottone Condividi vi aggiunge anche i luoghi trovati, compressi con
+// deflate+base64url: chi apre il link salta la chiamata Overpass. Le
+// isocrone non si includono (troppo grandi per una URL): resta la sola
+// chiamata Valhalla, poi coperta dalla cache.
+function b64url(bytes){
+  let s='';
+  for(let i=0;i<bytes.length;i+=0x8000) s += String.fromCharCode.apply(null, bytes.subarray(i,i+0x8000));
+  return btoa(s).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
+}
+function unb64url(s){
+  s = s.replace(/-/g,'+').replace(/_/g,'/');
+  while(s.length%4) s += '=';
+  const bin = atob(s);
+  return Uint8Array.from(bin, c=>c.charCodeAt(0));
+}
+async function deflateB64(str){
+  if(typeof CompressionStream==='undefined') return null;
+  const cs = new Blob([new TextEncoder().encode(str)]).stream().pipeThrough(new CompressionStream('deflate-raw'));
+  return b64url(new Uint8Array(await new Response(cs).arrayBuffer()));
+}
+async function inflateB64(b64){
+  try{
+    if(typeof DecompressionStream==='undefined') return null;
+    const ds = new Blob([unb64url(b64)]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
+    return new TextDecoder().decode(await new Response(ds).arrayBuffer());
+  }catch(e){ return null; }
+}
+
+function currentFlags(){
+  return ($('#togTowns').checked?'t':'')+($('#togVillages').checked?'v':'')+($('#togPoi').checked?'p':'');
+}
+function lightHash(){
+  return `o=${origin.lat.toFixed(5)},${origin.lon.toFixed(5)}&n=${encodeURIComponent(origin.name)}&t=${maxMinutes}&f=${currentFlags()}`;
+}
+function syncHash(){
+  try{ history.replaceState(null,'','#'+lightHash()); }catch(e){}
+}
+
+async function buildShareUrl(){
+  let hash = lightHash();
+  if(lastPlaces && lastPlaces.length){
+    const payload = JSON.stringify({
+      f: lastPlacesFlags,
+      p: lastPlaces.map(p=>[+p.lat.toFixed(5), +p.lon.toFixed(5), p.name, p.place||0, p.poi||0])
+    });
+    const d = await deflateB64(payload);
+    // oltre ~6000 caratteri molte app troncano i link: meglio senza risultati
+    if(d && d.length < 6000) hash += '&d='+d;
+  }
+  return location.href.split('#')[0] + '#' + hash;
+}
+
+function parseHash(){
+  if(location.hash.length < 2) return null;
+  const p = new URLSearchParams(location.hash.slice(1));
+  const o = (p.get('o')||'').split(',').map(Number);
+  if(o.length!==2 || !isFinite(o[0]) || !isFinite(o[1])) return null;
+  return {
+    lat:o[0], lon:o[1],
+    name: p.get('n') || 'Ricerca condivisa',
+    t: +(p.get('t')||90),
+    f: p.get('f') ?? 't',
+    d: p.get('d')
+  };
+}
+
 // ---------- stato UI ----------
 function status(msg, cls){
   const el = $('#status');
@@ -358,6 +433,17 @@ function geoFail(){
   $('#geo-hint').style.display='block';
 }
 
+// ---------- condivisione ----------
+$('#shareBtn').onclick = async ()=>{
+  const btn = $('#shareBtn');
+  const url = await buildShareUrl();
+  try{ await navigator.clipboard.writeText(url); }
+  catch(e){ window.prompt('Copia il link:', url); }
+  const prev = btn.textContent;
+  btn.textContent = '✓ Link copiato!';
+  setTimeout(()=>{ btn.textContent = prev; }, 1600);
+};
+
 // ---------- selezione tempo ----------
 document.querySelectorAll('.chip').forEach(c=>{
   c.onclick = ()=>{
@@ -368,7 +454,7 @@ document.querySelectorAll('.chip').forEach(c=>{
   };
 });
 ['togTowns','togVillages','togPoi'].forEach(id=>{
-  $('#'+id).onchange = ()=>{ if(origin && isoFeatures.length) loadPlaces(); };
+  $('#'+id).onchange = ()=>{ if(origin && isoFeatures.length){ syncHash(); loadPlaces(); } };
 });
 
 // ---------- ricerche recenti ----------
@@ -457,6 +543,8 @@ async function run(){
     });
     const outer = L.geoJSON(isoFeatures[isoFeatures.length-1]);
     map.fitBounds(outer.getBounds().pad(0.05));
+    $('#shareSec').style.display='';
+    syncHash();
     status(null);
     await loadPlaces();
   }catch(e){
@@ -532,8 +620,16 @@ async function loadPlaces(){
 
   // la cache è per bbox+categorie: si tiene solo il minimo necessario
   // di ogni elemento, per non esaurire lo spazio di localStorage
-  const ovpKey = `ovp:${bbox}:${wantTowns?1:0}${wantVill?1:0}${wantPoi?1:0}`;
-  let places = cacheGet(ovpKey);
+  const flagKey = `${wantTowns?1:0}${wantVill?1:0}${wantPoi?1:0}`;
+  const ovpKey = `ovp:${bbox}:${flagKey}`;
+  let places = null;
+  if(sharedPlaces && sharedPlaces.f===flagKey){
+    // luoghi arrivati con un link condiviso: niente chiamata Overpass
+    places = sharedPlaces.p.map(a=>({lat:a[0],lon:a[1],name:a[2],place:a[3]||undefined,poi:a[4]||undefined}));
+    sharedPlaces = null;
+    cacheSet(ovpKey, places);
+  }
+  if(!places) places = cacheGet(ovpKey);
   if(!places){
     status('Cerco paesi e luoghi nel raggio…','load');
     try{
@@ -553,6 +649,8 @@ async function loadPlaces(){
       return;
     }
   }
+
+  lastPlaces = places; lastPlacesFlags = flagKey;
 
   const bands = {}; // minuti -> {towns:[], pois:[]}
   isoFeatures.forEach(f=>bands[f.properties.contour]={towns:[],pois:[]});
@@ -692,6 +790,22 @@ function fmtMin(m){
 function esc(s){ return String(s).replace(/[&<>"']/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 
 renderRecent();
+
+// ---------- avvio da link condiviso ----------
+(async ()=>{
+  const h = parseHash();
+  if(!h) return;
+  if([30,60,90,120].includes(h.t)) maxMinutes = h.t;
+  document.querySelectorAll('.chip').forEach(c=>c.classList.toggle('on', +c.dataset.m===maxMinutes));
+  $('#togTowns').checked = h.f.includes('t');
+  $('#togVillages').checked = h.f.includes('v');
+  $('#togPoi').checked = h.f.includes('p');
+  if(h.d){
+    const json = await inflateB64(h.d);
+    if(json){ try{ sharedPlaces = JSON.parse(json); }catch(e){} }
+  }
+  setOrigin(h.lat, h.lon, h.name);
+})();
 
 })();
 </script>
