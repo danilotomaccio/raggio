@@ -88,6 +88,18 @@
   }
   #results div:last-child{border-bottom:none}
   #results div:hover{background:var(--paper)}
+  /* ricerche recenti */
+  #recent .ritem{
+    display:flex;align-items:center;gap:8px;
+    padding:7px 6px;border-radius:9px;cursor:pointer;font-size:13.5px;
+  }
+  #recent .ritem:hover{background:#e9ebe4}
+  #recent .ritem .rname{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  #recent .x{
+    margin-left:auto;flex:none;background:none;color:var(--ink-soft);
+    font-size:11px;padding:2px 5px;border-radius:6px;
+  }
+  #recent .x:hover{color:var(--b90);background:#f4dcd4}
   /* chips tempo */
   .chips{display:flex;gap:8px}
   .chip{
@@ -192,6 +204,11 @@
       <div id="geo-hint">Se la posizione è bloccata dal browser, cerca il luogo qui sopra.</div>
     </section>
 
+    <section id="recentSec" style="display:none">
+      <div class="label">Ricerche recenti</div>
+      <div id="recent"></div>
+    </section>
+
     <section>
       <div class="label">Tempo massimo di guida</div>
       <div class="chips" role="group" aria-label="Tempo massimo">
@@ -216,7 +233,7 @@
     </div>
 
     <footer>
-      Dati © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a> · Isocrone: Valhalla (FOSSGIS) · Tempi esatti: OSRM · Geocoding: Nominatim. I tempi sono stime senza traffico.
+      Dati © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a> · Isocrone: Valhalla (FOSSGIS) · Tempi esatti: OSRM · Geocoding: Nominatim. I tempi sono stime senza traffico. Ricerche recenti e risultati sono salvati solo sul tuo dispositivo.
     </footer>
   </div>
   <div id="map"></div>
@@ -236,7 +253,11 @@ const $ = s => document.querySelector(s);
 let origin = null;          // {lat, lon, name}
 let maxMinutes = 90;
 let isoFeatures = [];       // features Valhalla ordinate per contour crescente
-let running = false;
+// Contatori di generazione: ogni nuova richiesta invalida quelle in corso,
+// così cambiare origine mentre si sta ancora calcolando riparte subito dal
+// nuovo punto e le risposte arrivate in ritardo vengono scartate.
+let gen = 0;
+let loadSeq = 0;
 
 // ---------- mappa ----------
 const map = L.map('map',{zoomControl:true}).setView([42.5,12.5],6);
@@ -250,8 +271,48 @@ const poiLayer   = L.layerGroup().addTo(map);
 let originMarker = null;
 
 map.on('click', e=>{
-  setOrigin(e.latlng.lat, e.latlng.lng, 'Punto scelto sulla mappa');
+  setOrigin(e.latlng.lat, e.latlng.lng,
+    `Punto sulla mappa (${e.latlng.lat.toFixed(3)}, ${e.latlng.lng.toFixed(3)})`);
 });
+
+// ---------- cache locale ----------
+// Le isocrone e i luoghi OSM cambiano molto lentamente: alla stessa ricerca
+// deve corrispondere lo stesso risultato, quindi le risposte vengono salvate
+// in localStorage per una settimana. Ricerca ripetuta = istantanea e senza
+// toccare i server pubblici (meno errori di saturazione).
+const CACHE_PREFIX = 'raggio:c:';
+const CACHE_TTL_MS = 7*24*60*60*1000;
+
+function cacheGet(key){
+  try{
+    const raw = localStorage.getItem(CACHE_PREFIX+key);
+    if(!raw) return null;
+    const {t,v} = JSON.parse(raw);
+    if(Date.now()-t > CACHE_TTL_MS){ localStorage.removeItem(CACHE_PREFIX+key); return null; }
+    return v;
+  }catch(e){ return null; }
+}
+function cacheSet(key, v){
+  const item = JSON.stringify({t:Date.now(), v});
+  try{ localStorage.setItem(CACHE_PREFIX+key, item); }
+  catch(e){
+    // quota piena: butta la metà più vecchia delle voci e riprova una volta
+    try{
+      const entries = [];
+      for(let i=0;i<localStorage.length;i++){
+        const k = localStorage.key(i);
+        if(k && k.startsWith(CACHE_PREFIX)){
+          let t = 0;
+          try{ t = JSON.parse(localStorage.getItem(k)).t||0; }catch(_){}
+          entries.push([k,t]);
+        }
+      }
+      entries.sort((a,b)=>a[1]-b[1]);
+      entries.slice(0, Math.ceil(entries.length/2)).forEach(([k])=>localStorage.removeItem(k));
+      localStorage.setItem(CACHE_PREFIX+key, item);
+    }catch(e2){ /* spazio esaurito: si va senza cache */ }
+  }
+}
 
 // ---------- stato UI ----------
 function status(msg, cls){
@@ -310,9 +371,52 @@ document.querySelectorAll('.chip').forEach(c=>{
   $('#'+id).onchange = ()=>{ if(origin && isoFeatures.length) loadPlaces(); };
 });
 
+// ---------- ricerche recenti ----------
+const RECENT_KEY = 'raggio:recent';
+const RECENT_MAX = 8;
+
+function getRecent(){
+  try{ return JSON.parse(localStorage.getItem(RECENT_KEY)) || []; }
+  catch(e){ return []; }
+}
+function setRecentList(list){
+  try{ localStorage.setItem(RECENT_KEY, JSON.stringify(list)); }catch(e){}
+  renderRecent();
+}
+function saveRecent(name, lat, lon){
+  // stessa voce (per nome o per punto vicino): si tiene solo la più recente
+  const list = getRecent().filter(r=>
+    r.name!==name && (Math.abs(r.lat-lat)>1e-3 || Math.abs(r.lon-lon)>1e-3)
+  );
+  list.unshift({name, lat, lon});
+  setRecentList(list.slice(0, RECENT_MAX));
+}
+function renderRecent(){
+  const list = getRecent();
+  $('#recentSec').style.display = list.length ? '' : 'none';
+  const box = $('#recent');
+  box.innerHTML='';
+  list.forEach((r,i)=>{
+    const d = document.createElement('div');
+    d.className='ritem';
+    const nm = document.createElement('span');
+    nm.className='rname'; nm.textContent = r.name;
+    const x = document.createElement('button');
+    x.className='x'; x.textContent='✕'; x.title='Rimuovi dalle recenti';
+    x.onclick = ev=>{
+      ev.stopPropagation();
+      const cur = getRecent(); cur.splice(i,1); setRecentList(cur);
+    };
+    d.appendChild(nm); d.appendChild(x);
+    d.onclick = ()=> setOrigin(r.lat, r.lon, r.name);
+    box.appendChild(d);
+  });
+}
+
 // ---------- origine ----------
 function setOrigin(lat, lon, name){
   origin = {lat, lon, name};
+  saveRecent(name, lat, lon);
   if(originMarker) map.removeLayer(originMarker);
   originMarker = L.marker([lat,lon],{
     icon:L.divIcon({className:'',html:'<div class="origin-pin"></div>',iconSize:[18,18],iconAnchor:[9,9]}),
@@ -323,20 +427,27 @@ function setOrigin(lat, lon, name){
 
 // ---------- isocrone (Valhalla) ----------
 async function run(){
-  if(running) return;
-  running = true;
+  const g = ++gen;   // invalida ogni run/loadPlaces precedente ancora in volo
   isoLayer.clearLayers(); townLayer.clearLayers(); poiLayer.clearLayers();
   $('#list').innerHTML='';
   status('Calcolo fin dove arrivi in '+fmtMin(maxMinutes)+'…','load');
   try{
-    const contours = [30,60,90,120].filter(m=>m<=maxMinutes).map(t=>({time:t}));
-    const req = {locations:[{lat:origin.lat,lon:origin.lon}],costing:'auto',contours,polygons:true};
-    const r = await fetch('https://valhalla1.openstreetmap.de/isochrone?json='+encodeURIComponent(JSON.stringify(req)));
-    if(!r.ok) throw new Error('HTTP '+r.status);
-    const gj = await r.json();
-    isoFeatures = (gj.features||[])
-      .filter(f=>f.geometry && (f.geometry.type==='Polygon'||f.geometry.type==='MultiPolygon'))
-      .sort((a,b)=>a.properties.contour-b.properties.contour);
+    const isoKey = `iso:${origin.lat.toFixed(4)},${origin.lon.toFixed(4)}:${maxMinutes}`;
+    let feats = cacheGet(isoKey);
+    if(!feats){
+      const contours = [30,60,90,120].filter(m=>m<=maxMinutes).map(t=>({time:t}));
+      const req = {locations:[{lat:origin.lat,lon:origin.lon}],costing:'auto',contours,polygons:true};
+      const r = await fetch('https://valhalla1.openstreetmap.de/isochrone?json='+encodeURIComponent(JSON.stringify(req)));
+      if(g!==gen) return;   // nel frattempo è stata scelta un'altra origine
+      if(!r.ok) throw new Error('HTTP '+r.status);
+      const gj = await r.json();
+      if(g!==gen) return;
+      feats = (gj.features||[])
+        .filter(f=>f.geometry && (f.geometry.type==='Polygon'||f.geometry.type==='MultiPolygon'))
+        .sort((a,b)=>a.properties.contour-b.properties.contour);
+      if(feats.length) cacheSet(isoKey, feats);
+    }
+    isoFeatures = feats;
     if(!isoFeatures.length) throw new Error('nessuna isocrona');
 
     // disegna dall'anello più grande al più piccolo
@@ -349,9 +460,9 @@ async function run(){
     status(null);
     await loadPlaces();
   }catch(e){
+    if(g!==gen) return;   // errore di una richiesta ormai superata: ignora
     status('Non riesco a calcolare le isocrone in questo momento (il servizio pubblico a volte è sovraccarico). Riprova tra qualche secondo.','err');
   }
-  running = false;
 }
 
 // ---------- Overpass con fallback tra mirror ----------
@@ -363,7 +474,10 @@ const OVERPASS_ENDPOINTS = [
   'https://overpass.private.coffee/api/interpreter',
   'https://overpass-api.de/api/interpreter'
 ];
-const OVERPASS_TIMEOUT_MS = 35000;
+// Il timeout lato client deve superare quello chiesto al server ([timeout:40]
+// nella query): così una query pesante ma valida termina lato server invece
+// di venire abortita dal client e scambiata per un mirror saturo.
+const OVERPASS_TIMEOUT_MS = 45000;
 
 async function queryOverpass(query){
   let lastErr;
@@ -393,6 +507,7 @@ async function queryOverpass(query){
 
 // ---------- luoghi (Overpass) ----------
 async function loadPlaces(){
+  const g = gen, ls = ++loadSeq;   // scarta la risposta se origine o filtri cambiano nel frattempo
   townLayer.clearLayers(); poiLayer.clearLayers();
   const wantTowns = $('#togTowns').checked;
   const wantVill  = $('#togVillages').checked;
@@ -413,32 +528,44 @@ async function loadPlaces(){
     parts.push(`nwr["historic"~"^(castle|archaeological_site)$"]["name"](${bbox});`);
     parts.push(`nwr["tourism"~"^(theme_park|zoo|aquarium)$"]["name"](${bbox});`);
   }
-  const query = `[out:json][timeout:60];( ${parts.join(' ')} );out center ${wantVill?900:500};`;
+  const query = `[out:json][timeout:40];( ${parts.join(' ')} );out center ${wantVill?900:500};`;
 
-  status('Cerco paesi e luoghi nel raggio…','load');
-  let els;
-  try{
-    els = await queryOverpass(query);
-  }catch(e){
-    status('Il servizio dei luoghi (Overpass) è saturo su tutti i mirror in questo momento. Riprova tra qualche secondo o riduci le categorie.','err');
-    return;
+  // la cache è per bbox+categorie: si tiene solo il minimo necessario
+  // di ogni elemento, per non esaurire lo spazio di localStorage
+  const ovpKey = `ovp:${bbox}:${wantTowns?1:0}${wantVill?1:0}${wantPoi?1:0}`;
+  let places = cacheGet(ovpKey);
+  if(!places){
+    status('Cerco paesi e luoghi nel raggio…','load');
+    try{
+      const els = await queryOverpass(query);
+      if(g!==gen || ls!==loadSeq) return;   // risposta ormai superata
+      places = els.map(el=>({
+        lat: el.lat ?? el.center?.lat,
+        lon: el.lon ?? el.center?.lon,
+        name: el.tags?.name,
+        place: el.tags?.place,
+        poi: el.tags?.historic || el.tags?.tourism
+      })).filter(p=>p.lat!=null && p.lon!=null && p.name);
+      cacheSet(ovpKey, places);
+    }catch(e){
+      if(g!==gen || ls!==loadSeq) return;
+      status('Il servizio dei luoghi (Overpass) è saturo su tutti i mirror in questo momento. Riprova tra qualche secondo o riduci le categorie.','err');
+      return;
+    }
   }
 
   const bands = {}; // minuti -> {towns:[], pois:[]}
   isoFeatures.forEach(f=>bands[f.properties.contour]={towns:[],pois:[]});
 
-  els.forEach(el=>{
-    const lat = el.lat ?? el.center?.lat, lon = el.lon ?? el.center?.lon;
-    const name = el.tags?.name;
-    if(lat==null||lon==null||!name) return;
-    const band = classify(lon,lat);
+  places.forEach(p=>{
+    const band = classify(p.lon,p.lat);
     if(band==null) return;
-    const entry = {name, lat, lon, km:haversine(origin.lat,origin.lon,lat,lon)};
-    if(el.tags.place){
-      entry.kind = el.tags.place;
+    const entry = {name:p.name, lat:p.lat, lon:p.lon, km:haversine(origin.lat,origin.lon,p.lat,p.lon)};
+    if(p.place){
+      entry.kind = p.place;
       bands[band].towns.push(entry);
     }else{
-      entry.kind = el.tags.historic || el.tags.tourism;
+      entry.kind = p.poi;
       entry.ico = ({castle:'🏰',archaeological_site:'🏛️',theme_park:'🎢',zoo:'🦁',aquarium:'🐠'})[entry.kind] || '★';
       bands[band].pois.push(entry);
     }
@@ -563,6 +690,8 @@ function fmtMin(m){
   return r? `${h} h ${r} min` : `${h} ${h>1?'ore':'ora'}`;
 }
 function esc(s){ return String(s).replace(/[&<>"']/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+
+renderRecent();
 
 })();
 </script>
