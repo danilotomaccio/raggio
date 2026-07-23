@@ -236,7 +236,11 @@ const $ = s => document.querySelector(s);
 let origin = null;          // {lat, lon, name}
 let maxMinutes = 90;
 let isoFeatures = [];       // features Valhalla ordinate per contour crescente
-let running = false;
+// Contatori di generazione: ogni nuova richiesta invalida quelle in corso,
+// così cambiare origine mentre si sta ancora calcolando riparte subito dal
+// nuovo punto e le risposte arrivate in ritardo vengono scartate.
+let gen = 0;
+let loadSeq = 0;
 
 // ---------- mappa ----------
 const map = L.map('map',{zoomControl:true}).setView([42.5,12.5],6);
@@ -323,8 +327,7 @@ function setOrigin(lat, lon, name){
 
 // ---------- isocrone (Valhalla) ----------
 async function run(){
-  if(running) return;
-  running = true;
+  const g = ++gen;   // invalida ogni run/loadPlaces precedente ancora in volo
   isoLayer.clearLayers(); townLayer.clearLayers(); poiLayer.clearLayers();
   $('#list').innerHTML='';
   status('Calcolo fin dove arrivi in '+fmtMin(maxMinutes)+'…','load');
@@ -332,8 +335,10 @@ async function run(){
     const contours = [30,60,90,120].filter(m=>m<=maxMinutes).map(t=>({time:t}));
     const req = {locations:[{lat:origin.lat,lon:origin.lon}],costing:'auto',contours,polygons:true};
     const r = await fetch('https://valhalla1.openstreetmap.de/isochrone?json='+encodeURIComponent(JSON.stringify(req)));
+    if(g!==gen) return;   // nel frattempo è stata scelta un'altra origine
     if(!r.ok) throw new Error('HTTP '+r.status);
     const gj = await r.json();
+    if(g!==gen) return;
     isoFeatures = (gj.features||[])
       .filter(f=>f.geometry && (f.geometry.type==='Polygon'||f.geometry.type==='MultiPolygon'))
       .sort((a,b)=>a.properties.contour-b.properties.contour);
@@ -349,9 +354,9 @@ async function run(){
     status(null);
     await loadPlaces();
   }catch(e){
+    if(g!==gen) return;   // errore di una richiesta ormai superata: ignora
     status('Non riesco a calcolare le isocrone in questo momento (il servizio pubblico a volte è sovraccarico). Riprova tra qualche secondo.','err');
   }
-  running = false;
 }
 
 // ---------- Overpass con fallback tra mirror ----------
@@ -363,7 +368,10 @@ const OVERPASS_ENDPOINTS = [
   'https://overpass.private.coffee/api/interpreter',
   'https://overpass-api.de/api/interpreter'
 ];
-const OVERPASS_TIMEOUT_MS = 35000;
+// Il timeout lato client deve superare quello chiesto al server ([timeout:40]
+// nella query): così una query pesante ma valida termina lato server invece
+// di venire abortita dal client e scambiata per un mirror saturo.
+const OVERPASS_TIMEOUT_MS = 45000;
 
 async function queryOverpass(query){
   let lastErr;
@@ -393,6 +401,7 @@ async function queryOverpass(query){
 
 // ---------- luoghi (Overpass) ----------
 async function loadPlaces(){
+  const g = gen, ls = ++loadSeq;   // scarta la risposta se origine o filtri cambiano nel frattempo
   townLayer.clearLayers(); poiLayer.clearLayers();
   const wantTowns = $('#togTowns').checked;
   const wantVill  = $('#togVillages').checked;
@@ -413,13 +422,15 @@ async function loadPlaces(){
     parts.push(`nwr["historic"~"^(castle|archaeological_site)$"]["name"](${bbox});`);
     parts.push(`nwr["tourism"~"^(theme_park|zoo|aquarium)$"]["name"](${bbox});`);
   }
-  const query = `[out:json][timeout:60];( ${parts.join(' ')} );out center ${wantVill?900:500};`;
+  const query = `[out:json][timeout:40];( ${parts.join(' ')} );out center ${wantVill?900:500};`;
 
   status('Cerco paesi e luoghi nel raggio…','load');
   let els;
   try{
     els = await queryOverpass(query);
+    if(g!==gen || ls!==loadSeq) return;   // risposta ormai superata
   }catch(e){
+    if(g!==gen || ls!==loadSeq) return;
     status('Il servizio dei luoghi (Overpass) è saturo su tutti i mirror in questo momento. Riprova tra qualche secondo o riduci le categorie.','err');
     return;
   }
