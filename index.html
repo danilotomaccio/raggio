@@ -100,6 +100,16 @@
     font-size:11px;padding:2px 5px;border-radius:6px;
   }
   #recent .x:hover{color:var(--b90);background:#f4dcd4}
+  /* origine e filtro risultati */
+  #originName{margin-top:10px;font-size:14px;font-weight:600}
+  #runBtn{width:100%;margin-top:8px}
+  #filterQ{
+    width:100%;padding:10px 12px;font:inherit;font-size:14px;
+    border:1.5px solid var(--hairline);border-radius:var(--radius);
+    background:var(--card);color:var(--ink);outline:none;margin-bottom:8px;
+  }
+  #filterQ:focus{border-color:var(--focus)}
+  .kchip.on{background:var(--ink);border-color:var(--ink);color:#fff}
   /* chips tempo */
   .chips{display:flex;gap:8px}
   .chip{
@@ -202,6 +212,10 @@
       <div id="results"></div>
       <button class="btn ghost" id="geoBtn">📍 Usa la mia posizione</button>
       <div id="geo-hint">Se la posizione è bloccata dal browser, cerca il luogo qui sopra.</div>
+      <div id="originInfo" style="display:none">
+        <div id="originName"></div>
+        <button class="btn" id="runBtn">Cerca nel raggio</button>
+      </div>
     </section>
 
     <section id="recentSec" style="display:none">
@@ -211,7 +225,7 @@
 
     <section>
       <div class="label">Tempo massimo di guida</div>
-      <div class="chips" role="group" aria-label="Tempo massimo">
+      <div class="chips" id="timeChips" role="group" aria-label="Tempo massimo">
         <button class="chip" data-m="30">30′</button>
         <button class="chip" data-m="60">1 h</button>
         <button class="chip on" data-m="90">1½ h</button>
@@ -227,6 +241,20 @@
     </section>
 
     <div id="status"></div>
+
+    <section id="shareSec" style="display:none;padding-bottom:10px">
+      <button class="btn ghost" id="shareBtn" style="margin-top:0">🔗 Condividi questa ricerca</button>
+    </section>
+
+    <section id="filterSec" style="display:none">
+      <div class="label">Filtra i risultati</div>
+      <input id="filterQ" type="text" placeholder="Filtra per nome…" autocomplete="off">
+      <div class="chips" id="kindChips">
+        <button class="chip kchip on" data-k="towns">Città</button>
+        <button class="chip kchip on" data-k="villages">Borghi</button>
+        <button class="chip kchip on" data-k="poi">POI</button>
+      </div>
+    </section>
 
     <div id="list">
       <div class="empty">Imposta un punto di partenza per cominciare. Puoi anche cliccare direttamente sulla mappa.</div>
@@ -258,6 +286,10 @@ let isoFeatures = [];       // features Valhalla ordinate per contour crescente
 // nuovo punto e le risposte arrivate in ritardo vengono scartate.
 let gen = 0;
 let loadSeq = 0;
+let sharedPlaces = null;    // risultati arrivati da un link condiviso, usati una volta
+let lastPlaces = null;      // ultimi luoghi renderizzati, per costruire il link
+let lastPlacesFlags = '';
+let lastBands = null;       // bande complete dell'ultimo render, per il filtro locale
 
 // ---------- mappa ----------
 const map = L.map('map',{zoomControl:true}).setView([42.5,12.5],6);
@@ -314,6 +346,163 @@ function cacheSet(key, v){
   }
 }
 
+// Una ricerca più ampia contiene quelle più strette: gli anelli di
+// "Matera entro 1½h" includono già quelli entro 1h e 30′, e i luoghi
+// trovati con più categorie in un'area più grande coprono le ricerche
+// con meno categorie in un'area contenuta. Il lookup quindi accetta
+// anche una voce "superset" e la riduce localmente.
+function isoFromCache(posKey, minutes){
+  const exact = cacheGet(`iso:${posKey}:${minutes}`);
+  if(exact) return exact;
+  for(const m of [30,60,90,120]){
+    if(m<=minutes) continue;
+    const wider = cacheGet(`iso:${posKey}:${m}`);
+    if(wider){
+      const sub = wider.filter(f=>f.properties.contour<=minutes);
+      if(sub.length) return sub;
+    }
+  }
+  return null;
+}
+
+// Lookup inverso: una voce per la stessa ricerca su un'area CONTENUTA
+// (es. Matera entro 1h quando ora serve 1½h). Non copre tutto, ma
+// permette di interrogare solo la cornice mancante e unire i risultati.
+function ovpInnerFromCache(bbox, flagKey){
+  const want = flagKey.split('').map(Number);
+  const [s,w,n,e] = bbox.split(',').map(Number);
+  const pfx = CACHE_PREFIX+'ovp:';
+  let best = null, bestArea = 0;
+  for(let i=0;i<localStorage.length;i++){
+    const k = localStorage.key(i);
+    if(!k || !k.startsWith(pfx)) continue;
+    const parts = k.slice(pfx.length).split(':');
+    if(parts.length!==2) continue;
+    const f = parts[1].split('').map(Number);
+    const c = parts[0].split(',').map(Number);
+    if(f.length!==3 || c.length!==4 || c.some(x=>!isFinite(x))) continue;
+    if((want[0]&&!f[0]) || (want[1]&&!f[1]) || (want[2]&&!f[2])) continue;
+    if(!(c[0]>=s && c[1]>=w && c[2]<=n && c[3]<=e)) continue;   // contenuta nel bbox richiesto
+    const area = Math.max(0,c[2]-c[0])*Math.max(0,c[3]-c[1]);
+    if(area>bestArea){
+      const v = cacheGet(k.slice(CACHE_PREFIX.length));
+      if(v){ best = {box:c, places:v}; bestArea = area; }
+    }
+  }
+  // sotto un quarto dell'area tanto vale la richiesta piena
+  const full = Math.max(0,n-s)*Math.max(0,e-w);
+  return (best && full>0 && bestArea/full>=0.25) ? best : null;
+}
+
+// Le (max 4) strisce che compongono outer meno inner, come stringhe bbox S,W,N,E
+function frameBoxes(outer, inner){
+  const [s,w,n,e] = outer, [js,jw,jn,je] = inner;
+  const out = [];
+  if(js>s) out.push([s,w,js,e]);      // striscia sud, larghezza piena
+  if(n>jn) out.push([jn,w,n,e]);      // striscia nord, larghezza piena
+  if(jw>w) out.push([js,w,jn,jw]);    // striscia ovest, tra sud e nord interni
+  if(e>je) out.push([js,je,jn,e]);    // striscia est
+  return out.map(b=>b.map(v=>v.toFixed(4)).join(','));
+}
+
+function dedupMerge(a, b){
+  const keyOf = p=>p.name+'|'+(+p.lat).toFixed(4)+','+(+p.lon).toFixed(4);
+  const seen = new Set(a.map(keyOf));
+  return a.concat(b.filter(p=>!seen.has(keyOf(p))));
+}
+
+function ovpFromCache(bbox, flagKey){
+  const exact = cacheGet(`ovp:${bbox}:${flagKey}`);
+  if(exact) return exact;
+  const want = flagKey.split('').map(Number);
+  const [s,w,n,e] = bbox.split(',').map(Number);
+  const pfx = CACHE_PREFIX+'ovp:';
+  for(let i=0;i<localStorage.length;i++){
+    const k = localStorage.key(i);
+    if(!k || !k.startsWith(pfx)) continue;
+    const parts = k.slice(pfx.length).split(':');
+    if(parts.length!==2) continue;
+    const f = parts[1].split('').map(Number);
+    const c = parts[0].split(',').map(Number);
+    if(f.length!==3 || c.length!==4 || c.some(x=>!isFinite(x))) continue;
+    // le categorie della voce devono includere quelle richieste…
+    if((want[0]&&!f[0]) || (want[1]&&!f[1]) || (want[2]&&!f[2])) continue;
+    // …e il suo bbox (S,W,N,E) deve contenere quello richiesto
+    if(!(c[0]<=s && c[1]<=w && c[2]>=n && c[3]>=e)) continue;
+    const v = cacheGet(k.slice(CACHE_PREFIX.length));
+    if(v) return v;
+  }
+  return null;
+}
+
+// ---------- link condivisibili ----------
+// La ricerca vive nell'hash della URL (#o=lat,lon&n=nome&t=minuti&f=filtri).
+// Il bottone Condividi vi aggiunge anche i luoghi trovati, compressi con
+// deflate+base64url: chi apre il link salta la chiamata Overpass. Le
+// isocrone non si includono (troppo grandi per una URL): resta la sola
+// chiamata Valhalla, poi coperta dalla cache.
+function b64url(bytes){
+  let s='';
+  for(let i=0;i<bytes.length;i+=0x8000) s += String.fromCharCode.apply(null, bytes.subarray(i,i+0x8000));
+  return btoa(s).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
+}
+function unb64url(s){
+  s = s.replace(/-/g,'+').replace(/_/g,'/');
+  while(s.length%4) s += '=';
+  const bin = atob(s);
+  return Uint8Array.from(bin, c=>c.charCodeAt(0));
+}
+async function deflateB64(str){
+  if(typeof CompressionStream==='undefined') return null;
+  const cs = new Blob([new TextEncoder().encode(str)]).stream().pipeThrough(new CompressionStream('deflate-raw'));
+  return b64url(new Uint8Array(await new Response(cs).arrayBuffer()));
+}
+async function inflateB64(b64){
+  try{
+    if(typeof DecompressionStream==='undefined') return null;
+    const ds = new Blob([unb64url(b64)]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
+    return new TextDecoder().decode(await new Response(ds).arrayBuffer());
+  }catch(e){ return null; }
+}
+
+function currentFlags(){
+  return ($('#togTowns').checked?'t':'')+($('#togVillages').checked?'v':'')+($('#togPoi').checked?'p':'');
+}
+function lightHash(){
+  return `o=${origin.lat.toFixed(5)},${origin.lon.toFixed(5)}&n=${encodeURIComponent(origin.name)}&t=${maxMinutes}&f=${currentFlags()}`;
+}
+function syncHash(){
+  try{ history.replaceState(null,'','#'+lightHash()); }catch(e){}
+}
+
+async function buildShareUrl(){
+  let hash = lightHash();
+  if(lastPlaces && lastPlaces.length){
+    const payload = JSON.stringify({
+      f: lastPlacesFlags,
+      p: lastPlaces.map(p=>[+p.lat.toFixed(5), +p.lon.toFixed(5), p.name, p.place||0, p.poi||0])
+    });
+    const d = await deflateB64(payload);
+    // oltre ~6000 caratteri molte app troncano i link: meglio senza risultati
+    if(d && d.length < 6000) hash += '&d='+d;
+  }
+  return location.href.split('#')[0] + '#' + hash;
+}
+
+function parseHash(){
+  if(location.hash.length < 2) return null;
+  const p = new URLSearchParams(location.hash.slice(1));
+  const o = (p.get('o')||'').split(',').map(Number);
+  if(o.length!==2 || !isFinite(o[0]) || !isFinite(o[1])) return null;
+  return {
+    lat:o[0], lon:o[1],
+    name: p.get('n') || 'Ricerca condivisa',
+    t: +(p.get('t')||90),
+    f: p.get('f') ?? 't',
+    d: p.get('d')
+  };
+}
+
 // ---------- stato UI ----------
 function status(msg, cls){
   const el = $('#status');
@@ -358,18 +547,40 @@ function geoFail(){
   $('#geo-hint').style.display='block';
 }
 
-// ---------- selezione tempo ----------
-document.querySelectorAll('.chip').forEach(c=>{
+// ---------- condivisione ----------
+$('#shareBtn').onclick = async ()=>{
+  const btn = $('#shareBtn');
+  const url = await buildShareUrl();
+  try{ await navigator.clipboard.writeText(url); }
+  catch(e){ window.prompt('Copia il link:', url); }
+  const prev = btn.textContent;
+  btn.textContent = '✓ Link copiato!';
+  setTimeout(()=>{ btn.textContent = prev; }, 1600);
+};
+
+// ---------- selezione tempo e categorie ----------
+// Nessuna richiesta parte da sola: cambiare tempo o categorie mostra solo
+// il bottone per (ri)avviare la ricerca, così spuntare tre opzioni non
+// genera tre chiamate.
+function markDirty(label){
+  if(!origin) return;
+  $('#originInfo').style.display='';
+  const btn = $('#runBtn');
+  btn.textContent = label || (isoFeatures.length ? 'Aggiorna la ricerca' : 'Cerca nel raggio');
+  btn.style.display='';
+}
+document.querySelectorAll('#timeChips .chip').forEach(c=>{
   c.onclick = ()=>{
-    document.querySelectorAll('.chip').forEach(x=>x.classList.remove('on'));
+    document.querySelectorAll('#timeChips .chip').forEach(x=>x.classList.remove('on'));
     c.classList.add('on');
     maxMinutes = +c.dataset.m;
-    if(origin) run();
+    if(origin){ syncHash(); markDirty(); }
   };
 });
 ['togTowns','togVillages','togPoi'].forEach(id=>{
-  $('#'+id).onchange = ()=>{ if(origin && isoFeatures.length) loadPlaces(); };
+  $('#'+id).onchange = ()=>{ if(origin){ syncHash(); markDirty(); } };
 });
+$('#runBtn').onclick = ()=> run();
 
 // ---------- ricerche recenti ----------
 const RECENT_KEY = 'raggio:recent';
@@ -408,13 +619,16 @@ function renderRecent(){
       const cur = getRecent(); cur.splice(i,1); setRecentList(cur);
     };
     d.appendChild(nm); d.appendChild(x);
-    d.onclick = ()=> setOrigin(r.lat, r.lon, r.name);
+    d.onclick = ()=> setOrigin(r.lat, r.lon, r.name, true);
     box.appendChild(d);
   });
 }
 
 // ---------- origine ----------
-function setOrigin(lat, lon, name){
+// Scegliere il punto lo mostra subito sulla mappa (marker + nome) senza
+// avviare la ricerca: parte solo dal bottone. Ricerche recenti e link
+// condivisi invece avviano subito (autorun): lì il click è già l'intenzione.
+function setOrigin(lat, lon, name, autorun){
   origin = {lat, lon, name};
   saveRecent(name, lat, lon);
   if(originMarker) map.removeLayer(originMarker);
@@ -422,29 +636,47 @@ function setOrigin(lat, lon, name){
     icon:L.divIcon({className:'',html:'<div class="origin-pin"></div>',iconSize:[18,18],iconAnchor:[9,9]}),
     zIndexOffset:1000
   }).addTo(map).bindPopup('<b>Partenza:</b> '+esc(name));
-  run();
+  originMarker.openPopup();
+  if(map.getZoom()<8) map.setView([lat,lon],9); else map.panTo([lat,lon]);
+  $('#originName').textContent = '📍 '+name;
+  status(null);
+  markDirty('Cerca nel raggio');
+  syncHash();
+  if(autorun) run();
 }
 
 // ---------- isocrone (Valhalla) ----------
 async function run(){
+  if(!origin) return;
   const g = ++gen;   // invalida ogni run/loadPlaces precedente ancora in volo
   isoLayer.clearLayers(); townLayer.clearLayers(); poiLayer.clearLayers();
   $('#list').innerHTML='';
+  $('#filterSec').style.display='none';
+  lastBands = null;
   status('Calcolo fin dove arrivi in '+fmtMin(maxMinutes)+'…','load');
   try{
-    const isoKey = `iso:${origin.lat.toFixed(4)},${origin.lon.toFixed(4)}:${maxMinutes}`;
-    let feats = cacheGet(isoKey);
+    const posKey = `${origin.lat.toFixed(4)},${origin.lon.toFixed(4)}`;
+    const isoKey = `iso:${posKey}:${maxMinutes}`;
+    let feats = isoFromCache(posKey, maxMinutes);
     if(!feats){
-      const contours = [30,60,90,120].filter(m=>m<=maxMinutes).map(t=>({time:t}));
+      // estensione all'insù: con anelli in cache per un tempo minore si
+      // chiedono a Valhalla solo i contorni mancanti e si fondono
+      let base = [], baseMax = 0;
+      for(const m of [90,60,30]){
+        if(m>=maxMinutes) continue;
+        const c = cacheGet(`iso:${posKey}:${m}`);
+        if(c && c.length){ base = c; baseMax = m; break; }
+      }
+      const contours = [30,60,90,120].filter(m=>m<=maxMinutes && m>baseMax).map(t=>({time:t}));
       const req = {locations:[{lat:origin.lat,lon:origin.lon}],costing:'auto',contours,polygons:true};
       const r = await fetch('https://valhalla1.openstreetmap.de/isochrone?json='+encodeURIComponent(JSON.stringify(req)));
       if(g!==gen) return;   // nel frattempo è stata scelta un'altra origine
       if(!r.ok) throw new Error('HTTP '+r.status);
       const gj = await r.json();
       if(g!==gen) return;
-      feats = (gj.features||[])
-        .filter(f=>f.geometry && (f.geometry.type==='Polygon'||f.geometry.type==='MultiPolygon'))
-        .sort((a,b)=>a.properties.contour-b.properties.contour);
+      const fresh = (gj.features||[])
+        .filter(f=>f.geometry && (f.geometry.type==='Polygon'||f.geometry.type==='MultiPolygon'));
+      feats = base.concat(fresh).sort((a,b)=>a.properties.contour-b.properties.contour);
       if(feats.length) cacheSet(isoKey, feats);
     }
     isoFeatures = feats;
@@ -457,11 +689,15 @@ async function run(){
     });
     const outer = L.geoJSON(isoFeatures[isoFeatures.length-1]);
     map.fitBounds(outer.getBounds().pad(0.05));
+    $('#shareSec').style.display='';
+    $('#runBtn').style.display='none';
+    syncHash();
     status(null);
     await loadPlaces();
   }catch(e){
     if(g!==gen) return;   // errore di una richiesta ormai superata: ignora
     status('Non riesco a calcolare le isocrone in questo momento (il servizio pubblico a volte è sovraccarico). Riprova tra qualche secondo.','err');
+    markDirty('Riprova');
   }
 }
 
@@ -517,47 +753,77 @@ async function loadPlaces(){
     $('#list').innerHTML='<div class="empty">Seleziona almeno una categoria da mostrare.</div>'; return;
   }
   const outer = L.geoJSON(isoFeatures[isoFeatures.length-1]).getBounds();
-  const bbox = [outer.getSouth(),outer.getWest(),outer.getNorth(),outer.getEast()].map(v=>v.toFixed(4)).join(',');
+  const box = [outer.getSouth(),outer.getWest(),outer.getNorth(),outer.getEast()];
+  const bbox = box.map(v=>v.toFixed(4)).join(',');
 
-  const parts = [];
-  if(wantTowns || wantVill){
-    const places = wantVill ? 'city|town|village' : 'city|town';
-    parts.push(`node["place"~"^(${places})$"](${bbox});`);
-  }
-  if(wantPoi){
-    parts.push(`nwr["historic"~"^(castle|archaeological_site)$"]["name"](${bbox});`);
-    parts.push(`nwr["tourism"~"^(theme_park|zoo|aquarium)$"]["name"](${bbox});`);
-  }
-  const query = `[out:json][timeout:40];( ${parts.join(' ')} );out center ${wantVill?900:500};`;
+  const partsFor = bb => {
+    const cl = [];
+    if(wantTowns || wantVill){
+      const pl = wantVill ? 'city|town|village' : 'city|town';
+      cl.push(`node["place"~"^(${pl})$"](${bb});`);
+    }
+    if(wantPoi){
+      cl.push(`nwr["historic"~"^(castle|archaeological_site)$"]["name"](${bb});`);
+      cl.push(`nwr["tourism"~"^(theme_park|zoo|aquarium)$"]["name"](${bb});`);
+    }
+    return cl;
+  };
 
   // la cache è per bbox+categorie: si tiene solo il minimo necessario
   // di ogni elemento, per non esaurire lo spazio di localStorage
-  const ovpKey = `ovp:${bbox}:${wantTowns?1:0}${wantVill?1:0}${wantPoi?1:0}`;
-  let places = cacheGet(ovpKey);
+  const flagKey = `${wantTowns?1:0}${wantVill?1:0}${wantPoi?1:0}`;
+  const ovpKey = `ovp:${bbox}:${flagKey}`;
+  let places = null;
+  if(sharedPlaces && sharedPlaces.f===flagKey){
+    // luoghi arrivati con un link condiviso: niente chiamata Overpass
+    places = sharedPlaces.p.map(a=>({lat:a[0],lon:a[1],name:a[2],place:a[3]||undefined,poi:a[4]||undefined}));
+    sharedPlaces = null;
+    cacheSet(ovpKey, places);
+  }
+  if(!places) places = ovpFromCache(bbox, flagKey);
   if(!places){
-    status('Cerco paesi e luoghi nel raggio…','load');
-    try{
-      const els = await queryOverpass(query);
-      if(g!==gen || ls!==loadSeq) return;   // risposta ormai superata
-      places = els.map(el=>({
-        lat: el.lat ?? el.center?.lat,
-        lon: el.lon ?? el.center?.lon,
-        name: el.tags?.name,
-        place: el.tags?.place,
-        poi: el.tags?.historic || el.tags?.tourism
-      })).filter(p=>p.lat!=null && p.lon!=null && p.name);
+    // estensione: con la stessa ricerca in cache su un'area contenuta
+    // (es. Matera entro 1h quando ora serve 1½h) si interroga solo la
+    // cornice mancante e si uniscono i risultati
+    const inner = ovpInnerFromCache(bbox, flagKey);
+    const clauses = inner ? frameBoxes(box, inner.box).flatMap(partsFor) : partsFor(bbox);
+    if(inner && !clauses.length){
+      places = inner.places;   // stessa area a meno di arrotondamenti
       cacheSet(ovpKey, places);
-    }catch(e){
-      if(g!==gen || ls!==loadSeq) return;
-      status('Il servizio dei luoghi (Overpass) è saturo su tutti i mirror in questo momento. Riprova tra qualche secondo o riduci le categorie.','err');
-      return;
+    }else{
+      const query = `[out:json][timeout:40];( ${clauses.join(' ')} );out center ${wantVill?900:500};`;
+      status(inner ? 'Estendo la ricerca all\'area rimanente…' : 'Cerco paesi e luoghi nel raggio…','load');
+      try{
+        const els = await queryOverpass(query);
+        if(g!==gen || ls!==loadSeq) return;   // risposta ormai superata
+        const fresh = els.map(el=>({
+          lat: el.lat ?? el.center?.lat,
+          lon: el.lon ?? el.center?.lon,
+          name: el.tags?.name,
+          place: el.tags?.place,
+          poi: el.tags?.historic || el.tags?.tourism
+        })).filter(p=>p.lat!=null && p.lon!=null && p.name);
+        places = inner ? dedupMerge(inner.places, fresh) : fresh;
+        cacheSet(ovpKey, places);
+      }catch(e){
+        if(g!==gen || ls!==loadSeq) return;
+        status('Il servizio dei luoghi (Overpass) è saturo su tutti i mirror in questo momento. Riprova tra qualche secondo o riduci le categorie.','err');
+        markDirty('Riprova');
+        return;
+      }
     }
   }
+
+  lastPlaces = places; lastPlacesFlags = flagKey;
+
+  // una voce di cache "superset" può contenere categorie non richieste:
+  // si filtra sempre a quelle selezionate, su qualunque percorso
+  const kindOk = p => p.place ? (p.place==='village' ? wantVill : wantTowns) : wantPoi;
 
   const bands = {}; // minuti -> {towns:[], pois:[]}
   isoFeatures.forEach(f=>bands[f.properties.contour]={towns:[],pois:[]});
 
-  places.forEach(p=>{
+  places.filter(kindOk).forEach(p=>{
     const band = classify(p.lon,p.lat);
     if(band==null) return;
     const entry = {name:p.name, lat:p.lat, lon:p.lon, km:haversine(origin.lat,origin.lon,p.lat,p.lon)};
@@ -571,9 +837,49 @@ async function loadPlaces(){
     }
   });
 
-  renderBands(bands);
+  lastBands = bands;
+  setupResultFilter(bands);
+  applyResultFilter();
   status(null);
 }
+
+// ---------- filtro locale dei risultati ----------
+// Agisce su lista e mappa senza nuove richieste: testo per nome più
+// chip per tipo (città, borghi, punti d'interesse).
+function setupResultFilter(bands){
+  let nT=0, nV=0, nP=0;
+  for(const m in bands){
+    bands[m].towns.forEach(t=> t.kind==='village' ? nV++ : nT++);
+    nP += bands[m].pois.length;
+  }
+  const counts = {towns:nT, villages:nV, poi:nP};
+  $('#filterQ').value='';
+  document.querySelectorAll('.kchip').forEach(ch=>{
+    ch.classList.add('on');
+    ch.style.display = counts[ch.dataset.k] ? '' : 'none';
+  });
+  $('#filterSec').style.display = (nT+nV+nP) ? '' : 'none';
+}
+
+function applyResultFilter(){
+  if(!lastBands){ return; }
+  const q = $('#filterQ').value.trim().toLowerCase();
+  const on = {};
+  document.querySelectorAll('.kchip').forEach(ch=> on[ch.dataset.k] = ch.classList.contains('on'));
+  const match = name => !q || name.toLowerCase().includes(q);
+  const out = {};
+  for(const m in lastBands){
+    out[m] = {
+      towns: lastBands[m].towns.filter(t=> (t.kind==='village' ? on.villages : on.towns) && match(t.name)),
+      pois:  lastBands[m].pois.filter(p=> on.poi && match(p.name))
+    };
+  }
+  renderBands(out);
+}
+$('#filterQ').addEventListener('input', applyResultFilter);
+document.querySelectorAll('.kchip').forEach(ch=>{
+  ch.onclick = ()=>{ ch.classList.toggle('on'); applyResultFilter(); };
+});
 
 // primo anello (più piccolo) che contiene il punto
 function classify(lon,lat){
@@ -603,6 +909,7 @@ function inRing(x,y,ring){
 
 // ---------- render ----------
 function renderBands(bands){
+  townLayer.clearLayers(); poiLayer.clearLayers();
   const list = $('#list');
   list.innerHTML='';
   let total=0;
@@ -627,7 +934,7 @@ function renderBands(bands){
     b.towns.forEach(t=> addMarker(t,m,false));
     b.pois.forEach(p=> addMarker(p,m,true));
   });
-  if(!total) list.innerHTML='<div class="empty">Nessun luogo trovato. Prova ad aumentare il tempo o ad attivare i piccoli borghi.</div>';
+  if(!total) list.innerHTML='<div class="empty">Nessun luogo da mostrare. Prova a modificare i filtri, ad aumentare il tempo o ad attivare altre categorie.</div>';
 }
 
 function rowEl(p,m,isPoi){
@@ -692,6 +999,22 @@ function fmtMin(m){
 function esc(s){ return String(s).replace(/[&<>"']/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 
 renderRecent();
+
+// ---------- avvio da link condiviso ----------
+(async ()=>{
+  const h = parseHash();
+  if(!h) return;
+  if([30,60,90,120].includes(h.t)) maxMinutes = h.t;
+  document.querySelectorAll('#timeChips .chip').forEach(c=>c.classList.toggle('on', +c.dataset.m===maxMinutes));
+  $('#togTowns').checked = h.f.includes('t');
+  $('#togVillages').checked = h.f.includes('v');
+  $('#togPoi').checked = h.f.includes('p');
+  if(h.d){
+    const json = await inflateB64(h.d);
+    if(json){ try{ sharedPlaces = JSON.parse(json); }catch(e){} }
+  }
+  setOrigin(h.lat, h.lon, h.name, true);
+})();
 
 })();
 </script>
