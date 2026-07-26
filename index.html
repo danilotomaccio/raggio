@@ -365,6 +365,52 @@ function isoFromCache(posKey, minutes){
   return null;
 }
 
+// Lookup inverso: una voce per la stessa ricerca su un'area CONTENUTA
+// (es. Matera entro 1h quando ora serve 1½h). Non copre tutto, ma
+// permette di interrogare solo la cornice mancante e unire i risultati.
+function ovpInnerFromCache(bbox, flagKey){
+  const want = flagKey.split('').map(Number);
+  const [s,w,n,e] = bbox.split(',').map(Number);
+  const pfx = CACHE_PREFIX+'ovp:';
+  let best = null, bestArea = 0;
+  for(let i=0;i<localStorage.length;i++){
+    const k = localStorage.key(i);
+    if(!k || !k.startsWith(pfx)) continue;
+    const parts = k.slice(pfx.length).split(':');
+    if(parts.length!==2) continue;
+    const f = parts[1].split('').map(Number);
+    const c = parts[0].split(',').map(Number);
+    if(f.length!==3 || c.length!==4 || c.some(x=>!isFinite(x))) continue;
+    if((want[0]&&!f[0]) || (want[1]&&!f[1]) || (want[2]&&!f[2])) continue;
+    if(!(c[0]>=s && c[1]>=w && c[2]<=n && c[3]<=e)) continue;   // contenuta nel bbox richiesto
+    const area = Math.max(0,c[2]-c[0])*Math.max(0,c[3]-c[1]);
+    if(area>bestArea){
+      const v = cacheGet(k.slice(CACHE_PREFIX.length));
+      if(v){ best = {box:c, places:v}; bestArea = area; }
+    }
+  }
+  // sotto un quarto dell'area tanto vale la richiesta piena
+  const full = Math.max(0,n-s)*Math.max(0,e-w);
+  return (best && full>0 && bestArea/full>=0.25) ? best : null;
+}
+
+// Le (max 4) strisce che compongono outer meno inner, come stringhe bbox S,W,N,E
+function frameBoxes(outer, inner){
+  const [s,w,n,e] = outer, [js,jw,jn,je] = inner;
+  const out = [];
+  if(js>s) out.push([s,w,js,e]);      // striscia sud, larghezza piena
+  if(n>jn) out.push([jn,w,n,e]);      // striscia nord, larghezza piena
+  if(jw>w) out.push([js,w,jn,jw]);    // striscia ovest, tra sud e nord interni
+  if(e>je) out.push([js,je,jn,e]);    // striscia est
+  return out.map(b=>b.map(v=>v.toFixed(4)).join(','));
+}
+
+function dedupMerge(a, b){
+  const keyOf = p=>p.name+'|'+(+p.lat).toFixed(4)+','+(+p.lon).toFixed(4);
+  const seen = new Set(a.map(keyOf));
+  return a.concat(b.filter(p=>!seen.has(keyOf(p))));
+}
+
 function ovpFromCache(bbox, flagKey){
   const exact = cacheGet(`ovp:${bbox}:${flagKey}`);
   if(exact) return exact;
@@ -613,16 +659,24 @@ async function run(){
     const isoKey = `iso:${posKey}:${maxMinutes}`;
     let feats = isoFromCache(posKey, maxMinutes);
     if(!feats){
-      const contours = [30,60,90,120].filter(m=>m<=maxMinutes).map(t=>({time:t}));
+      // estensione all'insù: con anelli in cache per un tempo minore si
+      // chiedono a Valhalla solo i contorni mancanti e si fondono
+      let base = [], baseMax = 0;
+      for(const m of [90,60,30]){
+        if(m>=maxMinutes) continue;
+        const c = cacheGet(`iso:${posKey}:${m}`);
+        if(c && c.length){ base = c; baseMax = m; break; }
+      }
+      const contours = [30,60,90,120].filter(m=>m<=maxMinutes && m>baseMax).map(t=>({time:t}));
       const req = {locations:[{lat:origin.lat,lon:origin.lon}],costing:'auto',contours,polygons:true};
       const r = await fetch('https://valhalla1.openstreetmap.de/isochrone?json='+encodeURIComponent(JSON.stringify(req)));
       if(g!==gen) return;   // nel frattempo è stata scelta un'altra origine
       if(!r.ok) throw new Error('HTTP '+r.status);
       const gj = await r.json();
       if(g!==gen) return;
-      feats = (gj.features||[])
-        .filter(f=>f.geometry && (f.geometry.type==='Polygon'||f.geometry.type==='MultiPolygon'))
-        .sort((a,b)=>a.properties.contour-b.properties.contour);
+      const fresh = (gj.features||[])
+        .filter(f=>f.geometry && (f.geometry.type==='Polygon'||f.geometry.type==='MultiPolygon'));
+      feats = base.concat(fresh).sort((a,b)=>a.properties.contour-b.properties.contour);
       if(feats.length) cacheSet(isoKey, feats);
     }
     isoFeatures = feats;
@@ -699,18 +753,21 @@ async function loadPlaces(){
     $('#list').innerHTML='<div class="empty">Seleziona almeno una categoria da mostrare.</div>'; return;
   }
   const outer = L.geoJSON(isoFeatures[isoFeatures.length-1]).getBounds();
-  const bbox = [outer.getSouth(),outer.getWest(),outer.getNorth(),outer.getEast()].map(v=>v.toFixed(4)).join(',');
+  const box = [outer.getSouth(),outer.getWest(),outer.getNorth(),outer.getEast()];
+  const bbox = box.map(v=>v.toFixed(4)).join(',');
 
-  const parts = [];
-  if(wantTowns || wantVill){
-    const places = wantVill ? 'city|town|village' : 'city|town';
-    parts.push(`node["place"~"^(${places})$"](${bbox});`);
-  }
-  if(wantPoi){
-    parts.push(`nwr["historic"~"^(castle|archaeological_site)$"]["name"](${bbox});`);
-    parts.push(`nwr["tourism"~"^(theme_park|zoo|aquarium)$"]["name"](${bbox});`);
-  }
-  const query = `[out:json][timeout:40];( ${parts.join(' ')} );out center ${wantVill?900:500};`;
+  const partsFor = bb => {
+    const cl = [];
+    if(wantTowns || wantVill){
+      const pl = wantVill ? 'city|town|village' : 'city|town';
+      cl.push(`node["place"~"^(${pl})$"](${bb});`);
+    }
+    if(wantPoi){
+      cl.push(`nwr["historic"~"^(castle|archaeological_site)$"]["name"](${bb});`);
+      cl.push(`nwr["tourism"~"^(theme_park|zoo|aquarium)$"]["name"](${bb});`);
+    }
+    return cl;
+  };
 
   // la cache è per bbox+categorie: si tiene solo il minimo necessario
   // di ogni elemento, per non esaurire lo spazio di localStorage
@@ -725,23 +782,35 @@ async function loadPlaces(){
   }
   if(!places) places = ovpFromCache(bbox, flagKey);
   if(!places){
-    status('Cerco paesi e luoghi nel raggio…','load');
-    try{
-      const els = await queryOverpass(query);
-      if(g!==gen || ls!==loadSeq) return;   // risposta ormai superata
-      places = els.map(el=>({
-        lat: el.lat ?? el.center?.lat,
-        lon: el.lon ?? el.center?.lon,
-        name: el.tags?.name,
-        place: el.tags?.place,
-        poi: el.tags?.historic || el.tags?.tourism
-      })).filter(p=>p.lat!=null && p.lon!=null && p.name);
+    // estensione: con la stessa ricerca in cache su un'area contenuta
+    // (es. Matera entro 1h quando ora serve 1½h) si interroga solo la
+    // cornice mancante e si uniscono i risultati
+    const inner = ovpInnerFromCache(bbox, flagKey);
+    const clauses = inner ? frameBoxes(box, inner.box).flatMap(partsFor) : partsFor(bbox);
+    if(inner && !clauses.length){
+      places = inner.places;   // stessa area a meno di arrotondamenti
       cacheSet(ovpKey, places);
-    }catch(e){
-      if(g!==gen || ls!==loadSeq) return;
-      status('Il servizio dei luoghi (Overpass) è saturo su tutti i mirror in questo momento. Riprova tra qualche secondo o riduci le categorie.','err');
-      markDirty('Riprova');
-      return;
+    }else{
+      const query = `[out:json][timeout:40];( ${clauses.join(' ')} );out center ${wantVill?900:500};`;
+      status(inner ? 'Estendo la ricerca all\'area rimanente…' : 'Cerco paesi e luoghi nel raggio…','load');
+      try{
+        const els = await queryOverpass(query);
+        if(g!==gen || ls!==loadSeq) return;   // risposta ormai superata
+        const fresh = els.map(el=>({
+          lat: el.lat ?? el.center?.lat,
+          lon: el.lon ?? el.center?.lon,
+          name: el.tags?.name,
+          place: el.tags?.place,
+          poi: el.tags?.historic || el.tags?.tourism
+        })).filter(p=>p.lat!=null && p.lon!=null && p.name);
+        places = inner ? dedupMerge(inner.places, fresh) : fresh;
+        cacheSet(ovpKey, places);
+      }catch(e){
+        if(g!==gen || ls!==loadSeq) return;
+        status('Il servizio dei luoghi (Overpass) è saturo su tutti i mirror in questo momento. Riprova tra qualche secondo o riduci le categorie.','err');
+        markDirty('Riprova');
+        return;
+      }
     }
   }
 
