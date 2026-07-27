@@ -66,6 +66,15 @@
     overflow-y:auto;overscroll-behavior:contain;
     pointer-events:none;
   }
+  /* …ma Safari su iOS si rifiuta di scorrere un contenitore con
+     pointer-events:none, anche quando i figli lo riattivano: il dito non
+     trova nessuno scroller e i pannelli restano inchiodati, col bottone
+     "Cerca nel raggio" irraggiungibile. Sui dispositivi touch la colonna
+     resta quindi interattiva, rinunciando al click-through sulla mappa
+     che le sta sotto. Riguarda anche i tablet, che usano il layout largo. */
+  @media (pointer:coarse){
+    #col{pointer-events:auto}
+  }
   .card{
     pointer-events:auto;background:var(--card);
     border-radius:var(--card-radius);box-shadow:var(--shadow);
@@ -440,7 +449,9 @@
   /* Sotto i 760px la colonna diventa un foglio in basso: la mappa tiene
      la parte alta e i pannelli scorrono sopra, a piena larghezza. */
   @media (max-width:760px){
-    #col{left:0;right:0;width:auto;top:36%;padding:10px 10px 14px;gap:10px;-webkit-overflow-scrolling:touch}
+    /* il foglio occupa il fondo dello schermo: qui il click-through non
+       serve, e pointer-events:auto è ciò che rende scorrevole su iOS */
+    #col{left:0;right:0;width:auto;top:36%;padding:10px 10px 14px;gap:10px;pointer-events:auto;-webkit-overflow-scrolling:touch}
     #sheet{width:100%}
     #legend{display:none!important}
     #credit{display:none}
@@ -1460,7 +1471,10 @@ async function run(){
       feats = base.concat(fresh).sort((a,b)=>a.properties.contour-b.properties.contour);
       if(feats.length) cacheSet(isoKey, feats);
     }
-    isoFeatures = feats;
+    // mai fidarsi di fasce più ampie di quelle chieste: un anello di troppo
+    // (da una voce di cache o da una risposta generosa) allargherebbe l'area
+    // e farebbe dichiarare un raggio che l'utente non ha chiesto
+    isoFeatures = feats.filter(f=>f.properties.contour<=maxMinutes);
     if(!isoFeatures.length) throw new Error('nessuna isocrona');
 
     // disegna dall'anello più grande al più piccolo
