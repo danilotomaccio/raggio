@@ -66,6 +66,15 @@
     overflow-y:auto;overscroll-behavior:contain;
     pointer-events:none;
   }
+  /* …ma Safari su iOS si rifiuta di scorrere un contenitore con
+     pointer-events:none, anche quando i figli lo riattivano: il dito non
+     trova nessuno scroller e i pannelli restano inchiodati, col bottone
+     "Cerca nel raggio" irraggiungibile. Sui dispositivi touch la colonna
+     resta quindi interattiva, rinunciando al click-through sulla mappa
+     che le sta sotto. Riguarda anche i tablet, che usano il layout largo. */
+  @media (pointer:coarse){
+    #col{pointer-events:auto}
+  }
   .card{
     pointer-events:auto;background:var(--card);
     border-radius:var(--card-radius);box-shadow:var(--shadow);
@@ -440,7 +449,9 @@
   /* Sotto i 760px la colonna diventa un foglio in basso: la mappa tiene
      la parte alta e i pannelli scorrono sopra, a piena larghezza. */
   @media (max-width:760px){
-    #col{left:0;right:0;width:auto;top:36%;padding:10px 10px 14px;gap:10px;-webkit-overflow-scrolling:touch}
+    /* il foglio occupa il fondo dello schermo: qui il click-through non
+       serve, e pointer-events:auto è ciò che rende scorrevole su iOS */
+    #col{left:0;right:0;width:auto;top:36%;padding:10px 10px 14px;gap:10px;pointer-events:auto;-webkit-overflow-scrolling:touch}
     #sheet{width:100%}
     #legend{display:none!important}
     #credit{display:none}
@@ -1368,6 +1379,65 @@ function stopLoading(){
   renderSetup();
 }
 
+// ---------- isocrone (Valhalla) ----------
+// Una richiesta a 2 ore copre un'area enorme ed è di gran lunga la più
+// pesante: senza timeout una risposta che non arriva lascia l'app a girare
+// a vuoto per sempre. E Valhalla descrive i propri rifiuti nel corpo della
+// risposta ({error_code, error}): buttarlo via rende ogni guasto uguale
+// a un generico "servizio sovraccarico".
+const ISO_TIMEOUT_MS = 40000;
+
+async function fetchIso(contours){
+  const req = {locations:[{lat:origin.lat,lon:origin.lon}],costing:'auto',contours,polygons:true};
+  const ctrl = new AbortController();
+  const timer = setTimeout(()=>ctrl.abort(), ISO_TIMEOUT_MS);
+  try{
+    const r = await fetch(
+      'https://valhalla1.openstreetmap.de/isochrone?json='+encodeURIComponent(JSON.stringify(req)),
+      {signal: ctrl.signal}
+    );
+    const text = await r.text();
+    let gj = null;
+    try{ gj = JSON.parse(text); }catch(_){}
+    if(!r.ok){
+      const why = gj && gj.error
+        ? gj.error + (gj.error_code ? ` [${gj.error_code}]` : '')
+        : 'HTTP '+r.status;
+      throw new Error(why);
+    }
+    if(!gj) throw new Error('risposta illeggibile dal servizio isocrone');
+    return (gj.features||[])
+      .filter(f=>f.geometry && (f.geometry.type==='Polygon'||f.geometry.type==='MultiPolygon'));
+  }catch(e){
+    if(e.name==='AbortError'){
+      const to = new Error(`nessuna risposta entro ${ISO_TIMEOUT_MS/1000} secondi`);
+      to.timedOut = true;
+      throw to;
+    }
+    throw e;
+  }finally{
+    clearTimeout(timer);
+  }
+}
+
+// Alcune istanze pubbliche limitano quante fasce si possono chiedere in una
+// volta sola. Se la richiesta unica viene RIFIUTATA si riprova a coppie: il
+// risultato è identico, perché ogni fascia è indipendente dalle altre.
+// Se invece il servizio non ha risposto affatto, insistere raddoppierebbe
+// solo l'attesa: lì ci si ferma subito.
+async function fetchIsoSplit(contours){
+  try{
+    return await fetchIso(contours);
+  }catch(e){
+    if(e.timedOut || contours.length < 2) throw e;
+    let out = [];
+    for(let i=0;i<contours.length;i+=2){
+      out = out.concat(await fetchIso(contours.slice(i,i+2)));
+    }
+    return out;
+  }
+}
+
 async function run(){
   if(!origin) return;
   if(!cats.towns && !cats.villages && !cats.poi){ toast('Seleziona almeno una categoria'); return; }
@@ -1395,18 +1465,16 @@ async function run(){
         if(c && c.length){ base = c; baseMax = m; break; }
       }
       const contours = [30,60,90,120].filter(m=>m<=maxMinutes && m>baseMax).map(t=>({time:t}));
-      const req = {locations:[{lat:origin.lat,lon:origin.lon}],costing:'auto',contours,polygons:true};
-      const r = await fetch('https://valhalla1.openstreetmap.de/isochrone?json='+encodeURIComponent(JSON.stringify(req)));
+      const fresh = await fetchIsoSplit(contours);
       if(g!==gen) return;   // nel frattempo è stata scelta un'altra origine
-      if(!r.ok) throw new Error('HTTP '+r.status);
-      const gj = await r.json();
-      if(g!==gen) return;
-      const fresh = (gj.features||[])
-        .filter(f=>f.geometry && (f.geometry.type==='Polygon'||f.geometry.type==='MultiPolygon'));
+      if(!fresh.length) throw new Error('nessuna isocrona restituita');
       feats = base.concat(fresh).sort((a,b)=>a.properties.contour-b.properties.contour);
       if(feats.length) cacheSet(isoKey, feats);
     }
-    isoFeatures = feats;
+    // mai fidarsi di fasce più ampie di quelle chieste: un anello di troppo
+    // (da una voce di cache o da una risposta generosa) allargherebbe l'area
+    // e farebbe dichiarare un raggio che l'utente non ha chiesto
+    isoFeatures = feats.filter(f=>f.properties.contour<=maxMinutes);
     if(!isoFeatures.length) throw new Error('nessuna isocrona');
 
     // disegna dall'anello più grande al più piccolo
@@ -1417,7 +1485,12 @@ async function run(){
     const outer = L.geoJSON(isoFeatures[isoFeatures.length-1]);
     map.fitBounds(outer.getBounds(), fitPadding());
 
-    applied = {origin:{...origin}, minutes:maxMinutes, cats:{...cats}};
+    // Se il servizio restituisce meno fasce di quelle chieste, i risultati
+    // valgono per quella più esterna davvero ottenuta: etichettarli col
+    // tempo richiesto direbbe una cosa falsa.
+    const got = Math.max(...isoFeatures.map(f=>f.properties.contour));
+    applied = {origin:{...origin}, minutes:got, cats:{...cats}};
+    if(got < maxMinutes) toast(`Il servizio è arrivato solo fino a ${BAND_SHORT[got]}: mostro questa fascia.`);
     dirty = false;
     syncHash();
     pushRecent(applied);
@@ -1426,7 +1499,13 @@ async function run(){
     stopLoading();
     applied = null;
     dirty = true;
-    status('Non riesco a calcolare le isocrone in questo momento (il servizio pubblico a volte è sovraccarico). Riprova tra qualche secondo.', true, true);
+    // il motivo vero, non un generico "riprova": è l'unico modo per capire
+    // se è saturazione, un limite del servizio o una fascia troppo ampia
+    const why = (e && e.message) ? e.message : 'errore sconosciuto';
+    const hint = maxMinutes >= 120
+      ? ' La fascia da 2 ore è la più pesante: se non passa, prova 1½ h.'
+      : ' Riprova tra qualche secondo.';
+    status(`Non riesco a calcolare le isocrone per ${fmtMin(maxMinutes)} — ${why}.${hint}`, true, true);
     renderSetup();   // dopo status(): l'invito iniziale deve sparire
     return;
   }
