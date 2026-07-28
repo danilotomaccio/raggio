@@ -630,6 +630,31 @@ const CHIP_LABEL  = {30:'30′',60:'1 h',90:'1½ h',120:'2 h'};
 const POI_ICO     = {castle:'🏰',archaeological_site:'🏛️',theme_park:'🎢',zoo:'🦁',aquarium:'🐠'};
 const POI_NAME    = {castle:'Castello',archaeological_site:'Sito archeologico',theme_park:'Parco a tema',zoo:'Zoo',aquarium:'Acquario'};
 const PLACE_NAME  = {city:'Città',town:'Paese',village:'Borgo'};
+
+// L'istanza pubblica di Valhalla rifiuta le isocrone oltre un certo tempo
+// (oggi 100 minuti) e lo dice nell'errore. Quando succede si ripiega sul
+// tetto dichiarato, e quella fascia non è più uno dei quattro valori
+// canonici: colori ed etichette vanno quindi calcolati, non cercati.
+function bandColor(m){
+  if(BAND_COLORS[m]) return BAND_COLORS[m];
+  const up = [30,60,90,120].find(x=>x>=m);
+  return BAND_COLORS[up] || '#64379f';
+}
+function bandShort(m){ return BAND_SHORT[m] || fmtMin(m); }
+function bandChip(m){ return CHIP_LABEL[m] || fmtMin(m); }
+function bandLabel(m){
+  if(BAND_LABEL[m]) return BAND_LABEL[m];
+  const all = isoFeatures.map(f=>f.properties.contour).sort((a,z)=>a-z);
+  const prev = all[all.indexOf(m)-1];
+  return prev ? `Da ${fmtMin(prev)} a ${fmtMin(m)}` : `Entro ${fmtMin(m)}`;
+}
+// "Exceeded max time: 100" -> 100. Leggere il tetto dall'errore invece di
+// scriverlo nel codice fa sì che l'app segua il servizio se cambia.
+function capFromError(e){
+  const m = e && e.message && /max time:\s*(\d+(?:\.\d+)?)/i.exec(e.message);
+  const v = m ? Math.floor(parseFloat(m[1])) : 0;
+  return (v > 0 && v < 600) ? v : 0;
+}
 const $ = s => document.querySelector(s);
 const $$ = s => Array.from(document.querySelectorAll(s));
 
@@ -1429,7 +1454,9 @@ async function fetchIsoSplit(contours){
   try{
     return await fetchIso(contours);
   }catch(e){
-    if(e.timedOut || contours.length < 2) throw e;
+    // un rifiuto per tempo massimo non si aggira spezzando la richiesta:
+    // la fascia troppo ampia resterebbe troppo ampia in ogni sottogruppo
+    if(e.timedOut || capFromError(e) || contours.length < 2) throw e;
     let out = [];
     for(let i=0;i<contours.length;i+=2){
       out = out.concat(await fetchIso(contours.slice(i,i+2)));
@@ -1464,8 +1491,21 @@ async function run(){
         const c = cacheGet(`iso:${posKey}:${m}`);
         if(c && c.length){ base = c; baseMax = m; break; }
       }
-      const contours = [30,60,90,120].filter(m=>m<=maxMinutes && m>baseMax).map(t=>({time:t}));
-      const fresh = await fetchIsoSplit(contours);
+      const wanted = [30,60,90,120].filter(m=>m<=maxMinutes && m>baseMax);
+      let fresh;
+      try{
+        fresh = await fetchIsoSplit(wanted.map(t=>({time:t})));
+      }catch(err){
+        // Il servizio pubblico non calcola isocrone oltre un certo tempo e
+        // lo dichiara nell'errore ("Exceeded max time: 100"). Invece di non
+        // dare nulla, si richiede il massimo consentito: meglio la fascia
+        // più ampia possibile, etichettata per quello che è.
+        const cap = capFromError(err);
+        const allowed = cap ? wanted.filter(m=>m<=cap) : [];
+        if(cap && cap > baseMax && !allowed.includes(cap)) allowed.push(cap);
+        if(!cap || !allowed.length) throw err;
+        fresh = await fetchIsoSplit(allowed.map(t=>({time:t})));
+      }
       if(g!==gen) return;   // nel frattempo è stata scelta un'altra origine
       if(!fresh.length) throw new Error('nessuna isocrona restituita');
       feats = base.concat(fresh).sort((a,b)=>a.properties.contour-b.properties.contour);
@@ -1479,18 +1519,19 @@ async function run(){
 
     // disegna dall'anello più grande al più piccolo
     [...isoFeatures].reverse().forEach(f=>{
-      const c = BAND_COLORS[f.properties.contour] || '#555';
+      const c = bandColor(f.properties.contour);
       L.geoJSON(f,{style:{color:c,weight:2.5,fillColor:c,fillOpacity:0.07}}).addTo(isoLayer);
     });
     const outer = L.geoJSON(isoFeatures[isoFeatures.length-1]);
     map.fitBounds(outer.getBounds(), fitPadding());
 
-    // Se il servizio restituisce meno fasce di quelle chieste, i risultati
-    // valgono per quella più esterna davvero ottenuta: etichettarli col
-    // tempo richiesto direbbe una cosa falsa.
+    // `minutes` resta il tempo chiesto (per chip, recenti e preferiti),
+    // `covered` è ciò che il servizio ha davvero coperto: sono diversi
+    // quando l'istanza pubblica si ferma prima, e le etichette dei
+    // risultati devono dire il secondo, non il primo.
     const got = Math.max(...isoFeatures.map(f=>f.properties.contour));
-    applied = {origin:{...origin}, minutes:got, cats:{...cats}};
-    if(got < maxMinutes) toast(`Il servizio è arrivato solo fino a ${BAND_SHORT[got]}: mostro questa fascia.`);
+    applied = {origin:{...origin}, minutes:maxMinutes, covered:got, cats:{...cats}};
+    if(got < maxMinutes) toast(`Il servizio pubblico si ferma a ${bandShort(got)}: è la fascia più ampia che riesco a calcolare.`);
     dirty = false;
     syncHash();
     pushRecent(applied);
@@ -1801,11 +1842,11 @@ function renderBandTabs(bands){
     box.appendChild(b);
   };
   mk('all','Tutte',total,null);
-  all.forEach(m=> mk(String(m), BAND_SHORT[m], countOf(bands[m]), BAND_COLORS[m]));
+  all.forEach(m=> mk(String(m), bandShort(m), countOf(bands[m]), bandColor(m)));
 
   $('#totalLabel').textContent = total===1 ? '1 luogo' : `${total} luoghi`;
   const a = applied;
-  $('#scopeLabel').textContent = a ? `entro ${BAND_SHORT[a.minutes]} da ${a.origin.name}` : '';
+  $('#scopeLabel').textContent = a ? `entro ${bandShort(a.covered || a.minutes)} da ${a.origin.name}` : '';
 }
 
 function renderLegend(){
@@ -1814,7 +1855,7 @@ function renderLegend(){
   activeBands().forEach(m=>{
     const d = document.createElement('div');
     d.className='row';
-    d.innerHTML = `<span class="swatch" style="background:${BAND_COLORS[m]}"></span><span>${BAND_SHORT[m]}</span>`;
+    d.innerHTML = `<span class="swatch" style="background:${bandColor(m)}"></span><span>${bandShort(m)}</span>`;
     box.appendChild(d);
   });
 }
@@ -1870,8 +1911,8 @@ function renderBands(bands){
     const div = document.createElement('div');
     div.className='band';
     div.innerHTML = `<div class="bandhead">
-        <span class="swatch" style="background:${BAND_COLORS[m]}"></span>
-        <b>${BAND_LABEL[m]}</b><span class="c">${n}</span>
+        <span class="swatch" style="background:${bandColor(m)}"></span>
+        <b>${bandLabel(m)}</b><span class="c">${n}</span>
       </div>`;
     if(!n) div.innerHTML += '<div class="empty">Nessun luogo in questa fascia.</div>';
     b.towns.forEach(t=> div.appendChild(rowEl(t,m,false)));
@@ -1896,12 +1937,12 @@ function rowEl(p,m,isPoi){
   d.className='item';
   const mark = isPoi
     ? `<span class="mark">${p.ico}</span>`
-    : `<span class="mark"><span class="swatch" style="background:${BAND_COLORS[m]};border-radius:50%"></span></span>`;
+    : `<span class="mark"><span class="swatch" style="background:${bandColor(m)};border-radius:50%"></span></span>`;
   // il tempo esatto per ogni luogo costerebbe una chiamata OSRM a testa:
   // in lista si mostra la fascia, il tempo puntuale è nel popup
   d.innerHTML = mark
     + `<span class="txt"><b>${esc(p.name)}</b><i>${esc(p.type||'')}</i></span>`
-    + `<span class="meta"><b>≤ ${CHIP_LABEL[m]}</b><i>${p.km.toFixed(0)} km</i></span>`;
+    + `<span class="meta"><b>≤ ${bandChip(m)}</b><i>${p.km.toFixed(0)} km</i></span>`;
   d.onclick = ()=>{
     map.flyTo([p.lat,p.lon], Math.max(map.getZoom(),10));
     if(p._marker) p._marker.openPopup();
@@ -1910,7 +1951,7 @@ function rowEl(p,m,isPoi){
 }
 
 function addMarker(p,m,isPoi){
-  const c = BAND_COLORS[m];
+  const c = bandColor(m);
   const mk = isPoi
     ? L.marker([p.lat,p.lon],{icon:L.divIcon({className:'',html:`<div style="font-size:17px;filter:drop-shadow(0 1px 1px rgba(0,0,0,.4))">${p.ico}</div>`,iconSize:[20,20],iconAnchor:[10,10]})})
     : L.circleMarker([p.lat,p.lon],{radius: p.kind==='city'?8:p.kind==='town'?6:4, color:'#fff', weight:1.5, fillColor:c, fillOpacity:0.95});
@@ -1925,7 +1966,7 @@ function popupHtml(p,m){
   const el = document.createElement('div');
   el.innerHTML = `
     <div class="popup-name">${esc(p.name)}</div>
-    <div class="popup-band" style="color:${BAND_COLORS[m]}">● ${BAND_LABEL[m].toLowerCase()} · ~${p.km.toFixed(0)} km</div>
+    <div class="popup-band" style="color:${bandColor(m)}">● ${bandLabel(m).toLowerCase()} · ~${p.km.toFixed(0)} km</div>
     <div class="popup-actions">
       <button data-x="exact">⏱ Tempo esatto di guida</button>
       <a class="sec" href="${gmaps}" target="_blank" rel="noopener">Indicazioni su Google Maps</a>
