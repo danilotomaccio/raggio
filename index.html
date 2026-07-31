@@ -268,13 +268,26 @@
   #resTop{padding:13px 14px 10px;border-bottom:1px solid var(--line-soft);flex:none}
   #resTop.hidden{display:none}
   .restitle{display:flex;align-items:baseline;gap:8px;margin-bottom:10px}
-  .restitle b{font-family:'Bricolage Grotesque',sans-serif;font-weight:700;font-size:17px;letter-spacing:-.01em}
-  .restitle .scope{font-size:12.5px;color:var(--ink-soft);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-  #shareBtn{
-    margin-left:auto;flex:none;font-size:12px;font-weight:600;
+  /* il conteggio non si spezza mai: a cedere è lo scope, che ha l'ellissi */
+  .restitle b{font-family:'Bricolage Grotesque',sans-serif;font-weight:700;font-size:17px;letter-spacing:-.01em;flex:none;white-space:nowrap}
+  .restitle .scope{flex:1 1 auto;min-width:0;font-size:12.5px;color:var(--ink-soft);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .acts{margin-left:auto;flex:none;display:flex;gap:6px;position:relative}
+  .acts>button{
+    flex:none;font-size:12px;font-weight:600;
     background:var(--pill);border-radius:8px;padding:5px 9px;
   }
-  #shareBtn:hover{background:#e4e8de}
+  .acts>button:hover{background:#e4e8de}
+  #exportMenu{
+    display:none;position:absolute;right:0;top:calc(100% + 6px);z-index:20;
+    background:var(--card);border:1.5px solid var(--line);border-radius:11px;
+    box-shadow:var(--shadow);overflow:hidden;min-width:130px;
+  }
+  #exportMenu.show{display:block}
+  #exportMenu button{
+    display:block;width:100%;text-align:left;
+    padding:9px 12px;font-size:13px;font-weight:600;
+  }
+  #exportMenu button:hover{background:var(--paper)}
 
   #bandTabs{display:flex;gap:6px;overflow-x:auto;padding-bottom:2px}
   .btab{
@@ -565,7 +578,14 @@
         <div class="restitle">
           <b id="totalLabel">0 luoghi</b>
           <span class="scope" id="scopeLabel"></span>
-          <button id="shareBtn">Condividi</button>
+          <span class="acts">
+            <button id="shareBtn" title="Copia il link di questa ricerca">Condividi</button>
+            <button id="exportBtn" aria-haspopup="true" aria-expanded="false" title="Scarica i risultati mostrati">Esporta ▾</button>
+            <span id="exportMenu">
+              <button data-fmt="json">JSON</button>
+              <button data-fmt="md">Markdown</button>
+            </span>
+          </span>
         </div>
         <div id="bandTabs"></div>
         <div class="filterrow">
@@ -960,6 +980,104 @@ async function copyShareLink(){
 $('#shareTop').onclick = copyShareLink;
 $('#shareBtn').onclick = copyShareLink;
 
+// ---------- esportazione ----------
+// Scarica ciò che è a schermo, non tutto il risultato: gli stessi filtri
+// che riducono lista e mappa riducono anche il file, e quali fossero
+// attivi resta scritto dentro, così l'export si sa rileggere.
+function slug(s){
+  return String(s||'').toLowerCase()
+    .normalize('NFD').replace(/[\u0300-\u036f]/g,'')
+    .replace(/[^a-z0-9]+/g,'-').replace(/^-+|-+$/g,'').slice(0,40) || 'ricerca';
+}
+function exportName(ext){
+  const o = applied && applied.origin ? applied.origin.name : 'ricerca';
+  return `raggio-${slug(o)}-${new Date().toISOString().slice(0,10)}.${ext}`;
+}
+function download(text, mime, name){
+  const url = URL.createObjectURL(new Blob([text], {type:mime+';charset=utf-8'}));
+  const a = document.createElement('a');
+  a.href = url; a.download = name;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(()=>URL.revokeObjectURL(url), 1000);
+}
+
+function exportJson(rows){
+  const a = applied;
+  return JSON.stringify({
+    generatoDa:'Raggio',
+    esportatoIl:new Date().toISOString(),
+    origine:{nome:a.origin.name, lat:+a.origin.lat.toFixed(5), lon:+a.origin.lon.toFixed(5)},
+    tempoMassimoRichiestoMin:a.minutes,
+    coperturaEffettivaMin:a.covered || a.minutes,
+    categorie:a.cats,
+    filtri:activeFilters(),
+    totale:rows.length,
+    luoghi:rows.map(p=>({
+      nome:p.name, tipo:p.type,
+      fasciaMin:p.band, fascia:bandLabel(p.band),
+      km:+p.km.toFixed(1), lat:+p.lat.toFixed(5), lon:+p.lon.toFixed(5)
+    })),
+    fonti:'OpenStreetMap · isocrone Valhalla · geocoding Nominatim'
+  }, null, 2);
+}
+
+function mdCell(s){ return String(s==null?'':s).replace(/\|/g,'\\|'); }
+
+function exportMd(rows){
+  const a = applied, f = activeFilters(), out = [];
+  const cov = a.covered || a.minutes;
+  out.push(`# Raggio — entro ${bandShort(cov)} da ${a.origin.name}`, '');
+  out.push(`- **Partenza:** ${a.origin.name} (${a.origin.lat.toFixed(5)}, ${a.origin.lon.toFixed(5)})`);
+  out.push(`- **Tempo massimo richiesto:** ${fmtMin(a.minutes)}`);
+  if(cov < a.minutes) out.push(`- **Copertura effettiva:** ${fmtMin(cov)} — oltre non arriva il servizio isocrone`);
+  out.push(`- **Categorie cercate:** ${catText(a.cats)}`);
+  const att = [];
+  if(f.fascia) att.push(`fascia ${bandShort(f.fascia)}`);
+  if(f.testo) att.push(`nome contiene "${f.testo}"`);
+  const off = Object.keys(f.tipi).filter(k=>!f.tipi[k]);
+  if(off.length) att.push(`esclusi ${off.join(', ')}`);
+  out.push(`- **Filtri applicati:** ${att.length ? att.join(' · ') : 'nessuno'}`);
+  out.push(`- **Luoghi elencati:** ${rows.length}`, '');
+
+  const byBand = new Map();
+  rows.forEach(p=>{
+    if(!byBand.has(p.band)) byBand.set(p.band, []);
+    byBand.get(p.band).push(p);
+  });
+  [...byBand.keys()].sort((x,z)=>x-z).forEach(m=>{
+    const g = byBand.get(m);
+    out.push(`## ${bandLabel(m)} (${g.length})`, '');
+    out.push('| Luogo | Tipo | Tempo | Distanza |', '| --- | --- | --- | --- |');
+    g.forEach(p=> out.push(`| ${mdCell(p.name)} | ${mdCell(p.type)} | ≤ ${bandChip(m)} | ${p.km.toFixed(0)} km |`));
+    out.push('');
+  });
+  if(!rows.length) out.push('_Nessun luogo corrisponde ai filtri attivi._', '');
+  out.push('---', '', 'Dati © OpenStreetMap · Isocrone Valhalla · Tempi OSRM · Geocoding Nominatim. Stime senza traffico.');
+  return out.join('\n') + '\n';
+}
+
+function doExport(fmt){
+  if(!applied) return;
+  const rows = visibleRows();
+  if(!rows.length){ toast('Nessun luogo da esportare con i filtri attivi'); return; }
+  if(fmt==='json') download(exportJson(rows), 'application/json', exportName('json'));
+  else download(exportMd(rows), 'text/markdown', exportName('md'));
+  toast(`Esportati ${rows.length} luoghi in ${fmt==='json'?'JSON':'Markdown'}`);
+}
+
+function closeExportMenu(){
+  $('#exportMenu').classList.remove('show');
+  $('#exportBtn').setAttribute('aria-expanded','false');
+}
+$('#exportBtn').onclick = e=>{
+  e.stopPropagation();
+  const open = $('#exportMenu').classList.toggle('show');
+  $('#exportBtn').setAttribute('aria-expanded', open ? 'true' : 'false');
+};
+$$('#exportMenu button').forEach(b=>{
+  b.onclick = e=>{ e.stopPropagation(); closeExportMenu(); doExport(b.dataset.fmt); };
+});
+
 // ---------- messaggi ----------
 function toast(msg){
   clearTimeout(toastT);
@@ -1198,11 +1316,14 @@ $('#scrim').onclick = closeDrawer;
 function closeDrawer(){ editingId = null; $('#drawer').classList.remove('show'); }
 // Esc chiude il drawer, ma non mentre si sta rinominando: lì annulla la modifica
 document.addEventListener('keydown', e=>{
-  if(e.key==='Escape' && !editingId) closeDrawer();
+  if(e.key!=='Escape') return;
+  closeExportMenu();
+  if(!editingId) closeDrawer();
 });
-// un click fuori chiude i suggerimenti del geocoder
+// un click fuori chiude i suggerimenti del geocoder e il menu di esportazione
 document.addEventListener('click', e=>{
   if(!e.target.closest('#idCard')) $('#results').style.display='none';
+  if(!e.target.closest('.acts')) closeExportMenu();
 }, true);
 
 $$('.dtab').forEach(t=>{
@@ -1825,6 +1946,35 @@ $$('.kchip').forEach(ch=>{
 
 function countOf(b){ return b ? b.towns.length + b.pois.length : 0; }
 
+// ---------- cosa è visibile ----------
+// Unica fonte di verità per lista, mappa ed esportazione: se un filtro
+// toglie un luogo dalla lista, sparisce anche dalla mappa e dal file.
+// L'ordine è lo stesso della lista (prima i centri abitati, poi i POI,
+// ciascun gruppo per distanza crescente).
+function visibleRows(){
+  const bands = filteredBands();
+  const out = [];
+  activeBands().forEach(m=>{
+    if(bandFilter!=='all' && String(m)!==bandFilter) return;
+    const b = bands[m];
+    if(!b) return;
+    const by = (a,z)=>a.km-z.km;
+    [...b.towns].sort(by).forEach(p=>out.push({...p, band:m}));
+    [...b.pois].sort(by).forEach(p=>out.push({...p, band:m}));
+  });
+  return out;
+}
+
+function activeFilters(){
+  const tipi = {};
+  $$('.kchip').forEach(c=> tipi[c.dataset.k] = c.classList.contains('on'));
+  return {
+    fascia: bandFilter==='all' ? null : +bandFilter,
+    testo: $('#filterQ').value.trim() || null,
+    tipi
+  };
+}
+
 function renderBandTabs(bands){
   const box = $('#bandTabs');
   box.innerHTML='';
@@ -1844,7 +1994,10 @@ function renderBandTabs(bands){
   mk('all','Tutte',total,null);
   all.forEach(m=> mk(String(m), bandShort(m), countOf(bands[m]), bandColor(m)));
 
-  $('#totalLabel').textContent = total===1 ? '1 luogo' : `${total} luoghi`;
+  // ogni tab dice quanti luoghi darebbe; il titolo dice quanti se ne
+  // stanno guardando adesso, che con una fascia selezionata sono meno
+  const shown = bandFilter==='all' ? total : countOf(bands[bandFilter]);
+  $('#totalLabel').textContent = shown===1 ? '1 luogo' : `${shown} luoghi`;
   const a = applied;
   $('#scopeLabel').textContent = a ? `entro ${bandShort(a.covered || a.minutes)} da ${a.origin.name}` : '';
 }
@@ -1887,8 +2040,9 @@ function inRing(x,y,ring){
 }
 
 // ---------- render della lista ----------
-// La mappa mostra sempre tutte le fasce; la lista mostra solo quella
-// selezionata nei tab, così scorrere una fascia non fa perdere il contesto.
+// Lista e mappa mostrano esattamente le stesse cose: selezionare una
+// fascia nei tab riduce anche i punti disegnati, così quello che si vede
+// e quello che si esporta coincidono sempre.
 function renderBands(bands){
   townLayer.clearLayers(); poiLayer.clearLayers();
   const list = $('#list');
@@ -1902,10 +2056,10 @@ function renderBands(bands){
     b.pois.sort((a,z)=>a.km-z.km);
     total += b.towns.length + b.pois.length;
 
+    if(bandFilter!=='all' && String(m)!==bandFilter) return;
+
     b.towns.forEach(t=> addMarker(t,m,false));
     b.pois.forEach(p=> addMarker(p,m,true));
-
-    if(bandFilter!=='all' && String(m)!==bandFilter) return;
 
     const n = b.towns.length + b.pois.length;
     const div = document.createElement('div');
